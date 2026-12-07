@@ -17,15 +17,23 @@ def plot_predictions(data_input: DataInput, prediction):
     """
 
     data_numpy = data_input.close.to_numpy()
-    lookback = data_numpy[data_numpy.size - data_input.lookback_period:]
+    lookback = data_numpy[data_numpy.size - data_input.lookback_period :]
     projection = np.append(lookback, prediction.reshape(-1))
     x_values = np.arange(len(projection))
-    
-    plt.plot(x_values[:data_input.lookback_period], projection[:data_input.lookback_period], color='royalblue')
-    plt.plot(x_values[data_input.lookback_period - 1:], projection[data_input.lookback_period - 1:], color='crimson')
-    plt.title('Stock projection')
-    plt.xlabel('Price (USD)')
-    plt.savefig(f'{data_input.data.ticker} Projection')
+
+    plt.plot(
+        x_values[: data_input.lookback_period],
+        projection[: data_input.lookback_period],
+        color="royalblue",
+    )
+    plt.plot(
+        x_values[data_input.lookback_period - 1 :],
+        projection[data_input.lookback_period - 1 :],
+        color="crimson",
+    )
+    plt.title("Stock projection")
+    plt.xlabel("Price (USD)")
+    plt.savefig(f"{data_input.data.ticker} Projection")
     plt.show()
 
 
@@ -34,23 +42,22 @@ class StockPredictionModel(nn.Module):
         super().__init__()
         self.hidden_size = 32
         self.num_layers = 2
-        self.lstm = nn.LSTM(input_size=15,
-                            hidden_size=self.hidden_size,
-                            num_layers=self.num_layers,
-                            batch_first=True,
-                            bidirectional=True,
-                            dropout=0.25
-                            )
+        self.lstm = nn.LSTM(
+            input_size=15,
+            hidden_size=self.hidden_size,
+            num_layers=self.num_layers,
+            batch_first=True,
+            bidirectional=True,
+            dropout=0.25,
+        )
 
-        self.fc = nn.Linear(self.hidden_size*2, prediction_period)
+        self.fc = nn.Linear(self.hidden_size * 2, prediction_period)
 
     def forward(self, x):
 
         # initialise long and short term memory to 0
-        h0 = torch.zeros(self.num_layers*2, x.size(
-            0), self.hidden_size).to(x.device)
-        c0 = torch.zeros(self.num_layers*2, x.size(
-            0), self.hidden_size).to(x.device)
+        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
+        c0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
 
         # forward pass
         out, (hn, cn) = self.lstm(x, (h0, c0))
@@ -73,9 +80,10 @@ def get_data() -> yf.Ticker:
     data = yf.Ticker(ticker_symbol)
 
     # Check if the ticker symbol is valid
-    while data.info.get('regularMarketPrice') is None:
+    while data.info.get("regularMarketPrice") is None:
         print(
-            f"Ticker symbol '{ticker_symbol}' is not available. Please enter a valid Wall Street ticker symbol: ")
+            f"Ticker symbol '{ticker_symbol}' is not available. Please enter a valid Wall Street ticker symbol: "
+        )
         ticker_symbol = input().strip().upper()
         data = yf.Ticker(ticker_symbol)
 
@@ -106,7 +114,8 @@ def get_prediction_period() -> int:
 
 
 def prepare_data(
-        data_input: DataInput, scaler_X: MinMaxScaler, scaler_y: MinMaxScaler) -> tuple[np.ndarray, np.ndarray]:
+    data_input: DataInput, scaler_X: MinMaxScaler, scaler_y: MinMaxScaler
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Prepares the data for training the neural network.
     Args:
@@ -121,20 +130,30 @@ def prepare_data(
     scaled_input = data.copy()
     scaled_input[features] = scaler_X.fit_transform(data[features])
     # Scale output data
-    scaled_output = data['Close'].copy()
-    scaled_output = scaler_y.fit_transform(data['Close'].values.reshape(-1, 1))
+    scaled_output = data["Close"].copy()
+    scaled_output = scaler_y.fit_transform(data["Close"].values.reshape(-1, 1))
 
     X, Y, final_window = [], [], []
     # Create input and output arrays for the neural network
-    for i in range(len(scaled_input) - data_input.lookback_period - data_input.prediction_period + 1):
-        X.append(scaled_input[features].iloc[i:i +
-                 data_input.lookback_period].values)
+    for i in range(
+        len(scaled_input)
+        - data_input.lookback_period
+        - data_input.prediction_period
+        + 1
+    ):
+        X.append(scaled_input[features].iloc[i : i + data_input.lookback_period].values)
         # Flatten converts to appropriate shape for pytorch
-        Y.append(scaled_output[i + data_input.lookback_period: i +
-                 data_input.lookback_period + data_input.prediction_period].flatten())
+        Y.append(
+            scaled_output[
+                i
+                + data_input.lookback_period : i
+                + data_input.lookback_period
+                + data_input.prediction_period
+            ].flatten()
+        )
     X = np.array(X)
     Y = np.array(Y)
-    final_window = scaled_input[features].iloc[-data_input.lookback_period:].values
+    final_window = scaled_input[features].iloc[-data_input.lookback_period :].values
     return X, Y, final_window
 
 
@@ -146,8 +165,7 @@ def run_model(data_input: DataInput):
     """
     scaler_X = MinMaxScaler(feature_range=(0, 1))
     scaler_y = MinMaxScaler(feature_range=(0, 1))
-    X_numpy, y_numpy, final_window_numpy = prepare_data(
-        data_input, scaler_X, scaler_y)
+    X_numpy, y_numpy, final_window_numpy = prepare_data(data_input, scaler_X, scaler_y)
     X = torch.from_numpy(X_numpy).float()
     y = torch.from_numpy(y_numpy).float()
     final_window = torch.from_numpy(final_window_numpy).float().unsqueeze(0)
@@ -163,7 +181,8 @@ def run_model(data_input: DataInput):
     loss_fn = nn.MSELoss()
     test_model_optimiser = torch.optim.Adam(test_model.parameters(), lr=0.01)
     prediction_model_optimiser = torch.optim.Adam(
-        stock_prediction_model.parameters(), lr=0.01)
+        stock_prediction_model.parameters(), lr=0.01
+    )
 
     torch.manual_seed(22)
     epochs = 200
@@ -192,7 +211,8 @@ def run_model(data_input: DataInput):
                 test_model_training_losses.append(loss.detach().numpy())
                 test_model_testing_losses.append(test_loss.detach().numpy())
                 print(
-                    f"Epoch: {epoch} | MAE Train Loss: {loss} | MAE Test Loss: {test_loss} ")
+                    f"Epoch: {epoch} | MAE Train Loss: {loss} | MAE Test Loss: {test_loss} "
+                )
 
     torch.manual_seed(22)
     prediction_model_losses = []
@@ -230,5 +250,6 @@ def main():
     run_model(input_data)
 
 
+# runs program
 if __name__ == "__main__":
     main()
