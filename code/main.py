@@ -86,7 +86,6 @@ def get_data() -> yf.Ticker:
         )
         ticker_symbol = input().strip().upper()
         data = yf.Ticker(ticker_symbol)
-
     # Data retrieval is successful
     print(f"Data for {ticker_symbol} retrieved successfully.")
     return data
