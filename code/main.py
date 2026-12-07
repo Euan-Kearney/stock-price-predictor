@@ -1,3 +1,4 @@
+from pathlib import Path
 import yfinance as yf
 import pandas as pd
 import numpy as np
@@ -33,7 +34,9 @@ def plot_predictions(data_input: DataInput, prediction):
     )
     plt.title("Stock projection")
     plt.xlabel("Price (USD)")
-    plt.savefig(f"{data_input.data.ticker} Projection")
+    graphs_dir = Path(__file__).resolve().parent.parent / "graphs"
+    graphs_dir.mkdir(exist_ok=True)
+    plt.savefig(graphs_dir / f"{data_input.data.ticker} Projection.png")
     plt.show()
 
 
