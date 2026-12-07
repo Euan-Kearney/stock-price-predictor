@@ -5,7 +5,7 @@ import numpy as np
 
 class DataInput:
     """
-    Class to initilaise and store data retrieved from yfinance for neural network input.
+    Class to initialise and store data retrieved from yfinance for neural network input.
     """
 
     def __init__(self, data: yf.Ticker, prediction_period: int):
@@ -46,6 +46,7 @@ class DataInput:
         """
         Returns a DataFrame containing the processed data for neural network input.
         """
+        # inf comes from pct_change on zero volume, and dropna alone would keep it
         return pd.DataFrame({
             'Open': self.open,
             'Close': self.close,
@@ -62,7 +63,7 @@ class DataInput:
             'EMA 10': self.ema_10,
             'Rolling Std 10': self.rolling_std_10,
             'RSI': self.rsi
-        }).dropna().reset_index(drop=True)
+        }).replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)
 
 
 def get_lookback_period(prediction_period: int, multiplier: int = 6) -> int:

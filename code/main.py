@@ -2,7 +2,6 @@ import argparse
 import sys
 from pathlib import Path
 import yfinance as yf
-import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import torch
@@ -35,7 +34,8 @@ def plot_predictions(data_input: DataInput, prediction):
         color="crimson",
     )
     plt.title("Stock projection")
-    plt.xlabel("Price (USD)")
+    plt.xlabel("Days")
+    plt.ylabel("Price (USD)")
     graphs_dir = Path(__file__).resolve().parent.parent / "graphs"
     graphs_dir.mkdir(exist_ok=True)
     plt.savefig(graphs_dir / f"{data_input.data.ticker} Projection.png")
@@ -43,12 +43,12 @@ def plot_predictions(data_input: DataInput, prediction):
 
 
 class StockPredictionModel(nn.Module):
-    def __init__(self, prediction_period):
+    def __init__(self, input_size, prediction_period):
         super().__init__()
         self.hidden_size = 32
         self.num_layers = 2
         self.lstm = nn.LSTM(
-            input_size=15,
+            input_size=input_size,
             hidden_size=self.hidden_size,
             num_layers=self.num_layers,
             batch_first=True,
@@ -91,46 +91,44 @@ def get_data(ticker_symbol: str) -> yf.Ticker:
 
 
 def prepare_data(
-    data_input: DataInput, scaler_X: MinMaxScaler, scaler_y: MinMaxScaler
-) -> tuple[np.ndarray, np.ndarray]:
+    data_input: DataInput,
+    scaler_X: MinMaxScaler,
+    scaler_y: MinMaxScaler,
+    fit_rows: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Prepares the data for training the neural network.
     Args:
         data_input (DataInput): An instance of DataInput containing the data and lookback period.
+        scaler_X (MinMaxScaler): Scaler for the input features.
+        scaler_y (MinMaxScaler): Scaler for the output (Close) values.
+        fit_rows (int | None): Fit the scalers on only the first fit_rows rows; all rows if None.
     Returns:
-        tuple: A tuple containing the input features (X) and output labels (Y) as numpy arrays.
+        tuple: The input windows (X), output labels (Y) and the most recent input window, as numpy arrays.
     """
 
     data = data_input.get_data()
-    features = data.columns.tolist()
-    # Scale input data
-    scaled_input = data.copy()
-    scaled_input[features] = scaler_X.fit_transform(data[features])
-    # Scale output data
-    scaled_output = data["Close"].copy()
-    scaled_output = scaler_y.fit_transform(data["Close"].values.reshape(-1, 1))
+    lookback = data_input.lookback_period
+    prediction = data_input.prediction_period
+    window_count = len(data) - lookback - prediction + 1
+    if window_count < 10:
+        sys.exit("Not enough price history for this prediction period.")
 
-    X, Y, final_window = [], [], []
+    scaled_input = scaler_X.fit(data.iloc[:fit_rows]).transform(data)
+    scaled_output = scaler_y.fit(data[["Close"]].iloc[:fit_rows]).transform(
+        data[["Close"]]
+    )
+
     # Create input and output arrays for the neural network
-    for i in range(
-        len(scaled_input)
-        - data_input.lookback_period
-        - data_input.prediction_period
-        + 1
-    ):
-        X.append(scaled_input[features].iloc[i : i + data_input.lookback_period].values)
-        # Flatten converts to appropriate shape for pytorch
-        Y.append(
-            scaled_output[
-                i
-                + data_input.lookback_period : i
-                + data_input.lookback_period
-                + data_input.prediction_period
-            ].flatten()
-        )
-    X = np.array(X)
-    Y = np.array(Y)
-    final_window = scaled_input[features].iloc[-data_input.lookback_period :].values
+    X = np.array([scaled_input[i : i + lookback] for i in range(window_count)])
+    # Flatten converts to appropriate shape for pytorch
+    Y = np.array(
+        [
+            scaled_output[i + lookback : i + lookback + prediction].flatten()
+            for i in range(window_count)
+        ]
+    )
+    final_window = scaled_input[-lookback:]
     return X, Y, final_window
 
 
@@ -146,14 +144,26 @@ def run_model(data_input: DataInput):
     X = torch.from_numpy(X_numpy).float()
     y = torch.from_numpy(y_numpy).float()
     final_window = torch.from_numpy(final_window_numpy).float().unsqueeze(0)
+    input_size = X.shape[2]
     torch.manual_seed(42)
-    test_model = StockPredictionModel(data_input.prediction_period)
+    test_model = StockPredictionModel(input_size, data_input.prediction_period)
     torch.manual_seed(42)
-    stock_prediction_model = StockPredictionModel(data_input.prediction_period)
-    # train test split of 75%
+    stock_prediction_model = StockPredictionModel(
+        input_size, data_input.prediction_period
+    )
+    # train test split of 80%
     train_split = int(len(X) * 0.8)
-    X_train, y_train = X[:train_split], y[:train_split]
-    X_test, y_test = X[train_split:], y[train_split:]
+    # Rescale for the test model with scalers fit only on the rows its training windows cover, so test data doesn't leak in
+    training_rows = (
+        train_split + data_input.lookback_period + data_input.prediction_period - 1
+    )
+    X_split_numpy, y_split_numpy, _ = prepare_data(
+        data_input, MinMaxScaler(), MinMaxScaler(), training_rows
+    )
+    X_split = torch.from_numpy(X_split_numpy).float()
+    y_split = torch.from_numpy(y_split_numpy).float()
+    X_train, y_train = X_split[:train_split], y_split[:train_split]
+    X_test, y_test = X_split[train_split:], y_split[train_split:]
 
     loss_fn = nn.MSELoss()
     test_model_optimiser = torch.optim.Adam(test_model.parameters(), lr=0.01)
@@ -163,10 +173,6 @@ def run_model(data_input: DataInput):
 
     torch.manual_seed(22)
     epochs = 200
-
-    test_model_training_losses = []
-    test_model_testing_losses = []
-    test_model_epoch_count = []
 
     print("Training and testing with current data:")
     # Training and testing with present data
@@ -180,20 +186,16 @@ def run_model(data_input: DataInput):
         test_model_optimiser.step()
 
         # Test
-        with torch.inference_mode():
-            test_pred = test_model(X_test)
-            test_loss = loss_fn(test_pred, y_test.type(torch.float))
-            if epoch % 10 == 0:
-                test_model_epoch_count.append(epoch)
-                test_model_training_losses.append(loss.detach().numpy())
-                test_model_testing_losses.append(test_loss.detach().numpy())
-                print(
-                    f"Epoch: {epoch} | MAE Train Loss: {loss} | MAE Test Loss: {test_loss} "
-                )
+        if epoch % 10 == 0:
+            # eval() turns dropout off for testing; train() above turns it back on
+            test_model.eval()
+            with torch.inference_mode():
+                test_loss = loss_fn(test_model(X_test), y_test)
+            print(
+                f"Epoch: {epoch} | MSE Train Loss: {loss} | MSE Test Loss: {test_loss} "
+            )
 
     torch.manual_seed(22)
-    prediction_model_losses = []
-    prediction_model_epoch_count = []
 
     # Training with all data for future predictions
     print("Training with all available")
@@ -206,14 +208,12 @@ def run_model(data_input: DataInput):
         loss.backward()
         prediction_model_optimiser.step()
         if epoch % 10 == 0:
-            prediction_model_epoch_count.append(epoch)
-            prediction_model_losses.append(loss.detach().numpy())
-            print(f"Epoch: {epoch} | Train Loss: {loss}")
+            print(f"Epoch: {epoch} | MSE Train Loss: {loss}")
 
     stock_prediction_model.eval()
     with torch.inference_mode():
         raw_prediction = stock_prediction_model(final_window)
-    scaled_prediction = raw_prediction.detach().numpy().squeeze().reshape(-1, 1)
+    scaled_prediction = raw_prediction.numpy().reshape(-1, 1)
     prediction = scaler_y.inverse_transform(scaled_prediction)
     print(f"prediction shape: {prediction.shape}")
     print(f"Predicted values: \n{prediction}")
