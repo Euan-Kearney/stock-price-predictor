@@ -1,3 +1,5 @@
+import argparse
+import sys
 from pathlib import Path
 import yfinance as yf
 import pandas as pd
@@ -70,49 +72,22 @@ class StockPredictionModel(nn.Module):
         return out
 
 
-def get_data() -> yf.Ticker:
+def get_data(ticker_symbol: str) -> yf.Ticker:
     """
-    Retrieves the data for a Wall Street stock ticker, based on user input
+    Retrieves the data for a Wall Street stock ticker
+    Args:
+        ticker_symbol (str): The Wall Street ticker symbol.
     Returns:
-        yf.Ticker: The RSI values.
+        yf.Ticker: The ticker data.
     """
-
-    # prompt the user for a Wall Street ticker symbol
-    print("Enter a Wall Street ticker symbol: ")
-    ticker_symbol = input().strip().upper()
+    ticker_symbol = ticker_symbol.strip().upper()
     data = yf.Ticker(ticker_symbol)
 
     # Check if the ticker symbol is valid
-    while data.info.get("regularMarketPrice") is None:
-        print(
-            f"Ticker symbol '{ticker_symbol}' is not available. Please enter a valid Wall Street ticker symbol: "
-        )
-        ticker_symbol = input().strip().upper()
-        data = yf.Ticker(ticker_symbol)
-    # Data retrieval is successful
+    if data.info.get("regularMarketPrice") is None:
+        sys.exit(f"Ticker symbol '{ticker_symbol}' is not available.")
     print(f"Data for {ticker_symbol} retrieved successfully.")
     return data
-
-
-def get_prediction_period() -> int:
-    """
-    Prompts user for how many days the stock prices should be predicted
-    Returns:
-        int: prediction period (days)
-    """
-    print("Enter the prediction period in days (1 <= predictions <= 30 ): ")
-    # prompt the user for a prediction period
-    # ensure the input is a valid integer between 1 and 30
-    while True:
-        try:
-            prediction_period = int(input().strip())
-            if 1 <= prediction_period <= 30:
-                return prediction_period
-            else:
-                print("Please enter a valid number between 1 and 30.")
-        except ValueError:
-            print("Invalid input. Please enter a number between 1 and 30.")
-            continue
 
 
 def prepare_data(
@@ -246,9 +221,19 @@ def run_model(data_input: DataInput):
 
 
 def main():
-    data = get_data()
-    prediction_period = get_prediction_period()
-    input_data = DataInput(data, prediction_period)
+    parser = argparse.ArgumentParser(description="Predict future stock closing prices.")
+    parser.add_argument("ticker", help="Wall Street ticker symbol, e.g. AAPL")
+    parser.add_argument(
+        "days",
+        type=int,
+        choices=range(1, 31),
+        metavar="days",
+        help="prediction period in days (1-30)",
+    )
+    args = parser.parse_args()
+
+    data = get_data(args.ticker)
+    input_data = DataInput(data, args.days)
     run_model(input_data)
 
 
