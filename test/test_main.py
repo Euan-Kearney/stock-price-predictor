@@ -41,54 +41,46 @@ def test_prepare_data_shapes(fake_ticker):
     lookback, prediction = data_input.lookback_period, data_input.prediction_period
     windows = rows - lookback - prediction + 1
 
-    X, Y, final_window = main.prepare_data(data_input, MinMaxScaler(), MinMaxScaler())
+    X, Y, final_window = main.prepare_data(data_input, MinMaxScaler())
 
-    assert X.shape == (windows, lookback, 15)
+    features = len(data_input.get_data().columns) - 1  # every column but Close
+    assert X.shape == (windows, lookback, features)
     assert Y.shape == (windows, prediction)
-    assert final_window.shape == (lookback, 15)
+    assert final_window.shape == (lookback, features)
 
 
-def test_prepare_data_windows_line_up_with_scaled_close(fake_ticker):
+def test_prepare_data_targets_are_cumulative_log_returns_from_last_close(fake_ticker):
     data_input = DataInput(fake_ticker, 3)
-    scaler_y = MinMaxScaler()
-    X, Y, final_window = main.prepare_data(data_input, MinMaxScaler(), scaler_y)
+    X, Y, final_window = main.prepare_data(data_input, MinMaxScaler())
 
-    close = scaler_y.transform(data_input.get_data()[["Close"]]).flatten()
+    close = data_input.get_data()["Close"].to_numpy()
     lookback = data_input.lookback_period
     for i in (0, len(Y) - 1):
-        np.testing.assert_allclose(Y[i], close[i + lookback : i + lookback + 3])
+        last_close = close[i + lookback - 1]
+        expected = 100 * np.log(close[i + lookback : i + lookback + 3] / last_close)
+        np.testing.assert_allclose(Y[i], expected)
     # Window i+1 is window i shifted by one day
     np.testing.assert_allclose(X[1][:-1], X[0][1:])
 
 
-def test_prepare_data_close_input_scaled_like_targets(fake_ticker):
-    # walk_forward's naive baseline reads the last input Close as a prediction of y, so both must share a scale
-    data_input = DataInput(fake_ticker, 3)
-    X, Y, _ = main.prepare_data(data_input, MinMaxScaler(), MinMaxScaler(), fit_rows=50)
-    close_idx = data_input.get_data().columns.get_loc("Close")
-    # last input day of window i+1 is the first target day of window i
-    np.testing.assert_allclose(X[1:, -1, close_idx], Y[:-1, 0])
-
-
-def test_prepare_data_scales_to_unit_range_when_fit_on_all_rows(fake_ticker):
-    X, Y, _ = main.prepare_data(DataInput(fake_ticker, 3), MinMaxScaler(), MinMaxScaler())
+def test_prepare_data_scales_inputs_to_unit_range_when_fit_on_all_rows(fake_ticker):
+    X, _, _ = main.prepare_data(DataInput(fake_ticker, 3), MinMaxScaler())
     assert X.min() >= 0 and X.max() <= 1
-    assert Y.min() >= 0 and Y.max() <= 1
 
 
 def test_prepare_data_fit_rows_only_fits_scaler_on_prefix(fake_ticker):
     data_input = DataInput(fake_ticker, 3)
-    scaler_y = MinMaxScaler()
-    main.prepare_data(data_input, MinMaxScaler(), scaler_y, fit_rows=50)
-    close = data_input.get_data()["Close"]
-    assert scaler_y.data_min_[0] == close.iloc[:50].min()
-    assert scaler_y.data_max_[0] == close.iloc[:50].max()
+    scaler_X = MinMaxScaler()
+    main.prepare_data(data_input, scaler_X, fit_rows=50)
+    features = data_input.get_data().drop(columns="Close")
+    np.testing.assert_array_equal(scaler_X.data_min_, features.iloc[:50].min())
+    np.testing.assert_array_equal(scaler_X.data_max_, features.iloc[:50].max())
 
 
 def test_prepare_data_exits_when_history_too_short():
     data_input = DataInput(FakeTicker(make_history(rows=50)), 5)  # 36 rows -> 2 windows, needs 10
     with pytest.raises(SystemExit, match="Not enough price history"):
-        main.prepare_data(data_input, MinMaxScaler(), MinMaxScaler())
+        main.prepare_data(data_input, MinMaxScaler())
 
 
 # --- StockPredictionModel ---
@@ -126,12 +118,16 @@ def test_run_model_plots_prediction_of_right_length(monkeypatch, capsys):
     monkeypatch.setattr(
         main, "plot_predictions", lambda d, p: captured.update(prediction=p)
     )
-    main.run_model(DataInput(FakeTicker(make_history(rows=60)), 2))  # small for speed
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 2)  # small for speed
+    main.run_model(data_input)
     prediction = captured["prediction"]
     assert prediction.shape == (2, 1)
     assert np.isfinite(prediction).all()
+    # predicted returns are turned back into prices near the last close, not left as raw model output
+    last_close = data_input.get_data()["Close"].iloc[-1]
+    np.testing.assert_allclose(prediction, last_close, rtol=0.2)
     out = capsys.readouterr().out
-    assert re.search(r"Fold 4: RMSE \$[\d.]+ vs naive \$[\d.]+", out)
+    assert re.search(r"Fold 4: RMSE [\d.]+% vs naive [\d.]+%", out)
     assert re.search(r"beats the naive last-close guess in \d of 4 folds", out)
 
 

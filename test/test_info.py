@@ -45,9 +45,9 @@ def test_data_input_sets_periods(fake_ticker):
 def test_get_data_has_all_features_and_no_missing_values(fake_ticker):
     df = DataInput(fake_ticker, 5).get_data()
     assert list(df.columns) == [
-        "Open", "Close", "High", "Low", "Volume", "Daily Returns", "Price Change",
-        "High-Low Diff", "Close/Open Ratio", "Volume Change", "SMA 5", "SMA 10",
-        "EMA 10", "Rolling Std 10", "RSI",
+        "Close", "Open/Close", "High/Close", "Low/Close", "Volume", "Daily Returns",
+        "Volume Change", "SMA 5/Close", "SMA 10/Close", "EMA 10/Close",
+        "Rolling Std 10/Close", "RSI",
     ]
     assert np.isfinite(df.to_numpy()).all()
     # RSI needs 14 diffs, so the first 14 rows are dropped
@@ -55,11 +55,25 @@ def test_get_data_has_all_features_and_no_missing_values(fake_ticker):
     assert list(df.index) == list(range(len(df)))
 
 
-def test_get_data_derived_features_match_source(fake_ticker):
+def test_get_data_price_features_are_relative_to_close(fake_ticker):
     df = DataInput(fake_ticker, 5).get_data()
-    np.testing.assert_allclose(df["Price Change"], df["Close"] - df["Open"])
-    np.testing.assert_allclose(df["High-Low Diff"], df["High"] - df["Low"])
-    np.testing.assert_allclose(df["Close/Open Ratio"], df["Close"] / df["Open"])
+    history = fake_ticker.history("5y")
+    source = history.iloc[14:]  # the rows get_data keeps
+    np.testing.assert_allclose(df["Close"], source["Close"])
+    for column in ("Open", "High", "Low"):
+        np.testing.assert_allclose(df[f"{column}/Close"], source[column] / source["Close"])
+    sma_5 = history["Close"].rolling(5).mean().iloc[14:]
+    np.testing.assert_allclose(df["SMA 5/Close"], sma_5 / source["Close"])
+
+
+def test_get_data_features_ignore_share_price_level():
+    # the same price path at 10x the price should give identical features, apart from Close itself
+    history = make_history()
+    scaled = history.copy()
+    scaled[["Open", "Close", "High", "Low"]] *= 10
+    df = DataInput(FakeTicker(history), 5).get_data().drop(columns="Close")
+    df_scaled = DataInput(FakeTicker(scaled), 5).get_data().drop(columns="Close")
+    pd.testing.assert_frame_equal(df, df_scaled)
 
 
 def test_get_data_drops_rows_with_infinite_volume_change():

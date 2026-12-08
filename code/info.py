@@ -30,9 +30,6 @@ class DataInput:
 
         # derived features
         self.daily_returns = self.info['Close'].pct_change()
-        self.price_change = self.info['Close'] - self.info['Open']
-        self.high_low_diff = self.info['High'] - self.info['Low']
-        self.close_open_ratio = self.info['Close'] / self.info['Open']
         self.volume_change = self.info['Volume'].pct_change()
 
         # technical indicators
@@ -45,23 +42,23 @@ class DataInput:
     def get_data(self) -> pd.DataFrame:
         """
         Returns a DataFrame containing the processed data for neural network input.
+        Price-level features are divided by Close, so they mean the same at any share price.
+        Close itself is kept for building the return targets, not as an input.
         """
+        close = self.close
         # inf comes from pct_change on zero volume, and dropna alone would keep it
         return pd.DataFrame({
-            'Open': self.open,
-            'Close': self.close,
-            'High': self.high,
-            'Low': self.low,
+            'Close': close,
+            'Open/Close': self.open / close,
+            'High/Close': self.high / close,
+            'Low/Close': self.low / close,
             'Volume': self.volume,
             'Daily Returns': self.daily_returns,
-            'Price Change': self.price_change,
-            'High-Low Diff': self.high_low_diff,
-            'Close/Open Ratio': self.close_open_ratio,
             'Volume Change': self.volume_change,
-            'SMA 5': self.sma_5,
-            'SMA 10': self.sma_10,
-            'EMA 10': self.ema_10,
-            'Rolling Std 10': self.rolling_std_10,
+            'SMA 5/Close': self.sma_5 / close,
+            'SMA 10/Close': self.sma_10 / close,
+            'EMA 10/Close': self.ema_10 / close,
+            'Rolling Std 10/Close': self.rolling_std_10 / close,
             'RSI': self.rsi
         }).replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)
 
