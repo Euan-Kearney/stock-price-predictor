@@ -1,3 +1,4 @@
+import re
 import sys
 from types import SimpleNamespace
 
@@ -152,6 +153,27 @@ def test_run_model_test_set_skips_windows_overlapping_training_targets(monkeypat
 
     # train, test (gap of prediction_period - 1), all windows, final window
     assert batch_sizes == {train_split, windows - train_split - 2, windows, 1}
+
+
+def test_run_model_trains_final_model_for_best_test_epoch(monkeypatch, capsys):
+    batch_sizes = []
+    real_forward = main.StockPredictionModel.forward
+
+    def spy_forward(self, x):
+        batch_sizes.append(x.shape[0])
+        return real_forward(self, x)
+
+    monkeypatch.setattr(main.StockPredictionModel, "forward", spy_forward)
+    monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 3)
+    windows = len(data_input.get_data()) - data_input.lookback_period - 3 + 1
+
+    main.run_model(data_input)
+
+    best_epoch = int(re.search(r"best at epoch (\d+)", capsys.readouterr().out)[1])
+    assert 1 <= best_epoch <= 200
+    # the final model is the only one fed every window at once, once per epoch
+    assert batch_sizes.count(windows) == best_epoch
 
 
 def test_run_model_exits_when_gap_leaves_no_test_windows(monkeypatch):

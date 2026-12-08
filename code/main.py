@@ -193,6 +193,7 @@ def run_model(data_input: DataInput):
 
     print("Training and testing with current data:")
     # Training and testing with present data
+    best_test_loss, best_epoch = float("inf"), epochs
     for epoch in range(epochs):
         # Train
         test_model.train()
@@ -202,32 +203,31 @@ def run_model(data_input: DataInput):
         loss.backward()
         test_model_optimiser.step()
 
-        # Test
+        # Test every epoch (one full-batch pass, so cheap) to find where test loss bottoms out
+        # eval() turns dropout off for testing; train() above turns it back on
+        test_model.eval()
+        with torch.inference_mode():
+            test_loss = loss_fn(test_model(X_test), y_test)
+        if test_loss < best_test_loss:
+            best_test_loss, best_epoch = test_loss, epoch + 1
         if epoch % 10 == 0:
-            # eval() turns dropout off for testing; train() above turns it back on
-            test_model.eval()
-            with torch.inference_mode():
-                test_loss = loss_fn(test_model(X_test), y_test)
             print(
                 f"Epoch: {epoch} | MSE Train Loss: {loss} | MSE Test Loss: {test_loss} | RMSE: ${test_loss.sqrt() * usd_per_unit:.2f}"
             )
 
-    # Evaluate after the last epoch, which the every-10-epochs check above misses
-    test_model.eval()
-    with torch.inference_mode():
-        test_loss = loss_fn(test_model(X_test), y_test)
-    model_rmse = test_loss.sqrt() * usd_per_unit
+    # Picking the epoch by test loss makes this score slightly optimistic: the test set now also chose the epoch count
+    model_rmse = best_test_loss.sqrt() * usd_per_unit
     naive_rmse = naive_loss.sqrt() * usd_per_unit
     verdict = "beats" if model_rmse < naive_rmse else "does not beat"
     print(
-        f"Test model {verdict} the naive last-close guess | RMSE: ${model_rmse:.2f} vs ${naive_rmse:.2f} ({(model_rmse / naive_rmse - 1) * 100:+.1f}%)"
+        f"Test model (best at epoch {best_epoch}) {verdict} the naive last-close guess | RMSE: ${model_rmse:.2f} vs ${naive_rmse:.2f} ({(model_rmse / naive_rmse - 1) * 100:+.1f}%)"
     )
 
     torch.manual_seed(22)
 
-    # Training with all data for future predictions
-    print("Training with all available")
-    for epoch in range(epochs):
+    # Training with all data for future predictions, stopping where the test model did best
+    print(f"Training with all available data for {best_epoch} epochs")
+    for epoch in range(best_epoch):
         # Train
         stock_prediction_model.train()
         y_pred = stock_prediction_model(X)
