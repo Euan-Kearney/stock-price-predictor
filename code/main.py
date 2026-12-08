@@ -134,9 +134,107 @@ def prepare_data(
     return X, Y, final_window
 
 
+def train_model(
+    X_train: torch.Tensor,
+    y_train: torch.Tensor,
+    epochs: int,
+    X_test: torch.Tensor | None = None,
+    y_test: torch.Tensor | None = None,
+) -> tuple[StockPredictionModel, list[float]]:
+    """
+    Trains a fresh model with full-batch Adam, testing it after every epoch if test data is given.
+    Args:
+        X_train, y_train (torch.Tensor): Training input windows and output labels.
+        epochs (int): Number of training epochs.
+        X_test, y_test (torch.Tensor | None): Test input windows and output labels, or None to skip testing.
+    Returns:
+        tuple: The trained model and its test loss after each epoch (empty without test data).
+    """
+    torch.manual_seed(42)
+    model = StockPredictionModel(X_train.shape[2], y_train.shape[1])
+    optimiser = torch.optim.Adam(model.parameters(), lr=0.01)
+    loss_fn = nn.MSELoss()
+    torch.manual_seed(22)
+    test_losses = []
+    for _ in range(epochs):
+        model.train()
+        loss = loss_fn(model(X_train), y_train)
+        optimiser.zero_grad()
+        loss.backward()
+        optimiser.step()
+        if X_test is not None:
+            # eval() turns dropout off for testing; train() above turns it back on
+            model.eval()
+            with torch.inference_mode():
+                test_losses.append(loss_fn(model(X_test), y_test).item())
+    return model, test_losses
+
+
+def walk_forward(data_input: DataInput, window_count: int, epochs: int) -> int:
+    """
+    Walk-forward validation: each fold trains a fresh model on all windows before a point in time
+    and tests it on the next 10% of windows, against a naive last-close guess.
+    Args:
+        data_input (DataInput): An instance of DataInput containing the data and lookback period.
+        window_count (int): Number of windows prepare_data makes from the data.
+        epochs (int): Maximum epochs to train each fold for.
+    Returns:
+        int: The epoch count that did best across the folds, to train the final model for.
+    """
+    lookback, prediction = data_input.lookback_period, data_input.prediction_period
+    folds = 4
+    test_size = window_count // 10
+    close_idx = data_input.get_data().columns.get_loc("Close")
+    results = []
+    for k in range(folds):
+        train_end = window_count - (folds - k) * test_size
+        # Neighbouring windows share prediction - 1 target days, so skip the test windows whose targets were training targets
+        test_start = train_end + prediction - 1
+        test_end = train_end + test_size
+        if test_start >= test_end:
+            sys.exit("Not enough price history to test this prediction period.")
+
+        # Rescale with scalers fit only on the rows this fold's training windows cover, so test data doesn't leak in
+        scaler_y = MinMaxScaler()
+        X_numpy, y_numpy, _ = prepare_data(
+            data_input, MinMaxScaler(), scaler_y, train_end + lookback + prediction - 1
+        )
+        X = torch.from_numpy(X_numpy).float()
+        y = torch.from_numpy(y_numpy).float()
+        X_test, y_test = X[test_start:test_end], y[test_start:test_end]
+
+        print(f"Fold {k + 1}/{folds}: training on {train_end} windows, testing on {len(X_test)}")
+        _, test_losses = train_model(X[:train_end], y[:train_end], epochs, X_test, y_test)
+
+        # Naive forecast: every future day equals the window's last close. X's Close column is scaled like y, so the losses compare directly
+        naive_prediction = X_test[:, -1, close_idx: close_idx + 1].expand_as(y_test)
+        naive_loss = nn.functional.mse_loss(naive_prediction, y_test).item()
+        results.append((np.array(test_losses), naive_loss, scaler_y.data_range_[0]))
+
+    # Pick one epoch count for all folds by the mean model/naive loss ratio, so folds at different price levels weigh equally
+    # shortcut: the test folds still choose this one number, so scores are slightly optimistic; hold out a final fold if that matters
+    mean_ratio = np.mean([losses / naive for losses, naive, _ in results], axis=0)
+    best_epoch = int(mean_ratio.argmin()) + 1
+
+    rmse_changes = []
+    for k, (losses, naive_loss, usd_per_unit) in enumerate(results):
+        model_rmse = np.sqrt(losses[best_epoch - 1]) * usd_per_unit
+        naive_rmse = np.sqrt(naive_loss) * usd_per_unit
+        rmse_changes.append((model_rmse / naive_rmse - 1) * 100)
+        print(
+            f"Fold {k + 1}: RMSE ${model_rmse:.2f} vs naive ${naive_rmse:.2f} ({rmse_changes[-1]:+.1f}%)"
+        )
+    wins = sum(change < 0 for change in rmse_changes)
+    print(
+        f"At epoch {best_epoch}, the test model beats the naive last-close guess in {wins} of {folds} folds "
+        f"(average RMSE {np.mean(rmse_changes):+.1f}% vs naive)"
+    )
+    return best_epoch
+
+
 def run_model(data_input: DataInput):
     """
-    Trains, tests and runs the stock prediction network
+    Validates, trains and runs the stock prediction network
     Args:
         data_input (DataInput): An instance of DataInput containing the data and lookback period.
     """
@@ -147,96 +245,12 @@ def run_model(data_input: DataInput):
     X = torch.from_numpy(X_numpy).float()
     y = torch.from_numpy(y_numpy).float()
     final_window = torch.from_numpy(final_window_numpy).float().unsqueeze(0)
-    input_size = X.shape[2]
-    torch.manual_seed(42)
-    test_model = StockPredictionModel(input_size, data_input.prediction_period)
-    torch.manual_seed(42)
-    stock_prediction_model = StockPredictionModel(
-        input_size, data_input.prediction_period
-    )
-    # train test split of 80%
-    train_split = int(len(X) * 0.8)
-    # Rescale for the test model with scalers fit only on the rows its training windows cover, so test data doesn't leak in
-    training_rows = (
-        train_split + data_input.lookback_period + data_input.prediction_period - 1
-    )
-    split_scaler_y = MinMaxScaler()
-    X_split_numpy, y_split_numpy, _ = prepare_data(
-        data_input, MinMaxScaler(), split_scaler_y, training_rows
-    )
-    X_split = torch.from_numpy(X_split_numpy).float()
-    y_split = torch.from_numpy(y_split_numpy).float()
-    X_train, y_train = X_split[:train_split], y_split[:train_split]
-    # Neighbouring windows share prediction_period - 1 target days, so skip the test windows whose targets were training targets
-    test_start = train_split + data_input.prediction_period - 1
-    if test_start >= len(X_split):
-        sys.exit("Not enough price history to test this prediction period.")
-    X_test, y_test = X_split[test_start:], y_split[test_start:]
-    loss_fn = nn.MSELoss()
 
-    # Naive forecast: every future day equals the window's last close. X's Close column is scaled like y, so the losses compare directly
-    close_idx = data_input.get_data().columns.get_loc("Close")
-    naive_prediction = X_test[:, -1,
-                              close_idx: close_idx + 1].expand_as(y_test)
-    naive_loss = loss_fn(naive_prediction, y_test)
-    usd_per_unit = split_scaler_y.data_range_[0]
-    print(
-        f"Naive last-close baseline | MSE Test Loss: {naive_loss} | RMSE: ${naive_loss.sqrt() * usd_per_unit:.2f}"
-    )
-    test_model_optimiser = torch.optim.Adam(test_model.parameters(), lr=0.01)
-    prediction_model_optimiser = torch.optim.Adam(
-        stock_prediction_model.parameters(), lr=0.01
-    )
+    best_epoch = walk_forward(data_input, len(X), epochs=200)
 
-    torch.manual_seed(22)
-    epochs = 200
-
-    print("Training and testing with current data:")
-    # Training and testing with present data
-    best_test_loss, best_epoch = float("inf"), epochs
-    for epoch in range(epochs):
-        # Train
-        test_model.train()
-        y_pred = test_model(X_train)
-        loss = loss_fn(y_pred, y_train)
-        test_model_optimiser.zero_grad()
-        loss.backward()
-        test_model_optimiser.step()
-
-        # Test every epoch (one full-batch pass, so cheap) to find where test loss bottoms out
-        # eval() turns dropout off for testing; train() above turns it back on
-        test_model.eval()
-        with torch.inference_mode():
-            test_loss = loss_fn(test_model(X_test), y_test)
-        if test_loss < best_test_loss:
-            best_test_loss, best_epoch = test_loss, epoch + 1
-        if epoch % 10 == 0:
-            print(
-                f"Epoch: {epoch} | MSE Train Loss: {loss} | MSE Test Loss: {test_loss} | RMSE: ${test_loss.sqrt() * usd_per_unit:.2f}"
-            )
-
-    # Picking the epoch by test loss makes this score slightly optimistic: the test set now also chose the epoch count
-    model_rmse = best_test_loss.sqrt() * usd_per_unit
-    naive_rmse = naive_loss.sqrt() * usd_per_unit
-    verdict = "beats" if model_rmse < naive_rmse else "does not beat"
-    print(
-        f"Test model (best at epoch {best_epoch}) {verdict} the naive last-close guess | RMSE: ${model_rmse:.2f} vs ${naive_rmse:.2f} ({(model_rmse / naive_rmse - 1) * 100:+.1f}%)"
-    )
-
-    torch.manual_seed(22)
-
-    # Training with all data for future predictions, stopping where the test model did best
+    # Training with all data for future predictions, stopping where the fold models did best
     print(f"Training with all available data for {best_epoch} epochs")
-    for epoch in range(best_epoch):
-        # Train
-        stock_prediction_model.train()
-        y_pred = stock_prediction_model(X)
-        loss = loss_fn(y_pred, y)
-        prediction_model_optimiser.zero_grad()
-        loss.backward()
-        prediction_model_optimiser.step()
-        if epoch % 10 == 0:
-            print(f"Epoch: {epoch} | MSE Train Loss: {loss}")
+    stock_prediction_model, _ = train_model(X, y, best_epoch)
 
     stock_prediction_model.eval()
     with torch.inference_mode():

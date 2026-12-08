@@ -62,7 +62,7 @@ def test_prepare_data_windows_line_up_with_scaled_close(fake_ticker):
 
 
 def test_prepare_data_close_input_scaled_like_targets(fake_ticker):
-    # run_model's naive baseline reads the last input Close as a prediction of y, so both must share a scale
+    # walk_forward's naive baseline reads the last input Close as a prediction of y, so both must share a scale
     data_input = DataInput(fake_ticker, 3)
     X, Y, _ = main.prepare_data(data_input, MinMaxScaler(), MinMaxScaler(), fit_rows=50)
     close_idx = data_input.get_data().columns.get_loc("Close")
@@ -126,36 +126,16 @@ def test_run_model_plots_prediction_of_right_length(monkeypatch, capsys):
     monkeypatch.setattr(
         main, "plot_predictions", lambda d, p: captured.update(prediction=p)
     )
-    main.run_model(DataInput(FakeTicker(make_history(rows=40)), 2))  # small for speed
+    main.run_model(DataInput(FakeTicker(make_history(rows=60)), 2))  # small for speed
     prediction = captured["prediction"]
     assert prediction.shape == (2, 1)
     assert np.isfinite(prediction).all()
     out = capsys.readouterr().out
-    assert "Naive last-close baseline" in out
-    assert "the naive last-close guess | RMSE:" in out
+    assert re.search(r"Fold 4: RMSE \$[\d.]+ vs naive \$[\d.]+", out)
+    assert re.search(r"beats the naive last-close guess in \d of 4 folds", out)
 
 
-def test_run_model_test_set_skips_windows_overlapping_training_targets(monkeypatch):
-    batch_sizes = set()
-    real_forward = main.StockPredictionModel.forward
-
-    def spy_forward(self, x):
-        batch_sizes.add(x.shape[0])
-        return real_forward(self, x)
-
-    monkeypatch.setattr(main.StockPredictionModel, "forward", spy_forward)
-    monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
-    data_input = DataInput(FakeTicker(make_history(rows=60)), 3)
-    windows = len(data_input.get_data()) - data_input.lookback_period - 3 + 1
-    train_split = int(windows * 0.8)
-
-    main.run_model(data_input)
-
-    # train, test (gap of prediction_period - 1), all windows, final window
-    assert batch_sizes == {train_split, windows - train_split - 2, windows, 1}
-
-
-def test_run_model_trains_final_model_for_best_test_epoch(monkeypatch, capsys):
+def test_run_model_walk_forward_folds_and_final_epochs(monkeypatch, capsys):
     batch_sizes = []
     real_forward = main.StockPredictionModel.forward
 
@@ -165,20 +145,34 @@ def test_run_model_trains_final_model_for_best_test_epoch(monkeypatch, capsys):
 
     monkeypatch.setattr(main.StockPredictionModel, "forward", spy_forward)
     monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
-    data_input = DataInput(FakeTicker(make_history(rows=60)), 3)
+    data_input = DataInput(FakeTicker(make_history(rows=100)), 3)
     windows = len(data_input.get_data()) - data_input.lookback_period - 3 + 1
+    test_size = windows // 10
 
     main.run_model(data_input)
 
-    best_epoch = int(re.search(r"best at epoch (\d+)", capsys.readouterr().out)[1])
-    assert 1 <= best_epoch <= 200
+    # each fold trains on everything before its 10% test block, the last block ending at the newest window
+    train_ends = {windows - (4 - k) * test_size for k in range(4)}
+    # test blocks skip prediction_period - 1 windows whose targets overlap training targets
+    test_windows = test_size - 2
+    assert set(batch_sizes) == train_ends | {test_windows, windows, 1}
+
     # the final model is the only one fed every window at once, once per epoch
+    best_epoch = int(re.search(r"At epoch (\d+)", capsys.readouterr().out)[1])
+    assert 1 <= best_epoch <= 200
     assert batch_sizes.count(windows) == best_epoch
+
+
+def test_train_model_tests_every_epoch_only_with_test_data():
+    X, y = torch.rand(8, 5, 15), torch.rand(8, 2)
+    _, test_losses = main.train_model(X, y, 3, X, y)
+    assert len(test_losses) == 3
+    assert main.train_model(X, y, 3)[1] == []
 
 
 def test_run_model_exits_when_gap_leaves_no_test_windows(monkeypatch):
     monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
-    data_input = DataInput(FakeTicker(make_history(rows=60)), 5)  # 12 windows: 9 train, 4-day gap
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 5)  # 12 windows: 1-window test blocks, 4-window gap
     with pytest.raises(SystemExit, match="Not enough price history to test"):
         main.run_model(data_input)
 
