@@ -19,7 +19,7 @@ def plot_predictions(data_input: DataInput, prediction):
     """
 
     data_numpy = data_input.close.to_numpy()
-    lookback = data_numpy[data_numpy.size - data_input.lookback_period :]
+    lookback = data_numpy[data_numpy.size - data_input.lookback_period:]
     projection = np.append(lookback, prediction.reshape(-1))
     x_values = np.arange(len(projection))
 
@@ -29,8 +29,8 @@ def plot_predictions(data_input: DataInput, prediction):
         color="royalblue",
     )
     plt.plot(
-        x_values[data_input.lookback_period - 1 :],
-        projection[data_input.lookback_period - 1 :],
+        x_values[data_input.lookback_period - 1:],
+        projection[data_input.lookback_period - 1:],
         color="crimson",
     )
     plt.title("Stock projection")
@@ -61,8 +61,10 @@ class StockPredictionModel(nn.Module):
     def forward(self, x):
 
         # initialise long and short term memory to 0
-        h0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
-        c0 = torch.zeros(self.num_layers * 2, x.size(0), self.hidden_size).to(x.device)
+        h0 = torch.zeros(self.num_layers * 2, x.size(0),
+                         self.hidden_size).to(x.device)
+        c0 = torch.zeros(self.num_layers * 2, x.size(0),
+                         self.hidden_size).to(x.device)
 
         # forward pass
         out, (hn, cn) = self.lstm(x, (h0, c0))
@@ -120,11 +122,11 @@ def prepare_data(
     )
 
     # Create input and output arrays for the neural network
-    X = np.array([scaled_input[i : i + lookback] for i in range(window_count)])
+    X = np.array([scaled_input[i: i + lookback] for i in range(window_count)])
     # Flatten converts to appropriate shape for pytorch
     Y = np.array(
         [
-            scaled_output[i + lookback : i + lookback + prediction].flatten()
+            scaled_output[i + lookback: i + lookback + prediction].flatten()
             for i in range(window_count)
         ]
     )
@@ -140,7 +142,8 @@ def run_model(data_input: DataInput):
     """
     scaler_X = MinMaxScaler(feature_range=(0, 1))
     scaler_y = MinMaxScaler(feature_range=(0, 1))
-    X_numpy, y_numpy, final_window_numpy = prepare_data(data_input, scaler_X, scaler_y)
+    X_numpy, y_numpy, final_window_numpy = prepare_data(
+        data_input, scaler_X, scaler_y)
     X = torch.from_numpy(X_numpy).float()
     y = torch.from_numpy(y_numpy).float()
     final_window = torch.from_numpy(final_window_numpy).float().unsqueeze(0)
@@ -157,15 +160,29 @@ def run_model(data_input: DataInput):
     training_rows = (
         train_split + data_input.lookback_period + data_input.prediction_period - 1
     )
+    split_scaler_y = MinMaxScaler()
     X_split_numpy, y_split_numpy, _ = prepare_data(
-        data_input, MinMaxScaler(), MinMaxScaler(), training_rows
+        data_input, MinMaxScaler(), split_scaler_y, training_rows
     )
     X_split = torch.from_numpy(X_split_numpy).float()
     y_split = torch.from_numpy(y_split_numpy).float()
     X_train, y_train = X_split[:train_split], y_split[:train_split]
-    X_test, y_test = X_split[train_split:], y_split[train_split:]
-
+    # Neighbouring windows share prediction_period - 1 target days, so skip the test windows whose targets were training targets
+    test_start = train_split + data_input.prediction_period - 1
+    if test_start >= len(X_split):
+        sys.exit("Not enough price history to test this prediction period.")
+    X_test, y_test = X_split[test_start:], y_split[test_start:]
     loss_fn = nn.MSELoss()
+
+    # Naive forecast: every future day equals the window's last close. X's Close column is scaled like y, so the losses compare directly
+    close_idx = data_input.get_data().columns.get_loc("Close")
+    naive_prediction = X_test[:, -1,
+                              close_idx: close_idx + 1].expand_as(y_test)
+    naive_loss = loss_fn(naive_prediction, y_test)
+    usd_per_unit = split_scaler_y.data_range_[0]
+    print(
+        f"Naive last-close baseline | MSE Test Loss: {naive_loss} | RMSE: ${naive_loss.sqrt() * usd_per_unit:.2f}"
+    )
     test_model_optimiser = torch.optim.Adam(test_model.parameters(), lr=0.01)
     prediction_model_optimiser = torch.optim.Adam(
         stock_prediction_model.parameters(), lr=0.01
@@ -192,8 +209,19 @@ def run_model(data_input: DataInput):
             with torch.inference_mode():
                 test_loss = loss_fn(test_model(X_test), y_test)
             print(
-                f"Epoch: {epoch} | MSE Train Loss: {loss} | MSE Test Loss: {test_loss} "
+                f"Epoch: {epoch} | MSE Train Loss: {loss} | MSE Test Loss: {test_loss} | RMSE: ${test_loss.sqrt() * usd_per_unit:.2f}"
             )
+
+    # Evaluate after the last epoch, which the every-10-epochs check above misses
+    test_model.eval()
+    with torch.inference_mode():
+        test_loss = loss_fn(test_model(X_test), y_test)
+    model_rmse = test_loss.sqrt() * usd_per_unit
+    naive_rmse = naive_loss.sqrt() * usd_per_unit
+    verdict = "beats" if model_rmse < naive_rmse else "does not beat"
+    print(
+        f"Test model {verdict} the naive last-close guess | RMSE: ${model_rmse:.2f} vs ${naive_rmse:.2f} ({(model_rmse / naive_rmse - 1) * 100:+.1f}%)"
+    )
 
     torch.manual_seed(22)
 
@@ -221,7 +249,8 @@ def run_model(data_input: DataInput):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Predict future stock closing prices.")
+    parser = argparse.ArgumentParser(
+        description="Predict future stock closing prices.")
     parser.add_argument("ticker", help="Wall Street ticker symbol, e.g. AAPL")
     parser.add_argument(
         "days",

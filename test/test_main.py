@@ -60,6 +60,15 @@ def test_prepare_data_windows_line_up_with_scaled_close(fake_ticker):
     np.testing.assert_allclose(X[1][:-1], X[0][1:])
 
 
+def test_prepare_data_close_input_scaled_like_targets(fake_ticker):
+    # run_model's naive baseline reads the last input Close as a prediction of y, so both must share a scale
+    data_input = DataInput(fake_ticker, 3)
+    X, Y, _ = main.prepare_data(data_input, MinMaxScaler(), MinMaxScaler(), fit_rows=50)
+    close_idx = data_input.get_data().columns.get_loc("Close")
+    # last input day of window i+1 is the first target day of window i
+    np.testing.assert_allclose(X[1:, -1, close_idx], Y[:-1, 0])
+
+
 def test_prepare_data_scales_to_unit_range_when_fit_on_all_rows(fake_ticker):
     X, Y, _ = main.prepare_data(DataInput(fake_ticker, 3), MinMaxScaler(), MinMaxScaler())
     assert X.min() >= 0 and X.max() <= 1
@@ -111,7 +120,7 @@ def test_plot_predictions_saves_png(fake_ticker, tmp_path, monkeypatch):
 
 # --- run_model ---
 
-def test_run_model_plots_prediction_of_right_length(monkeypatch):
+def test_run_model_plots_prediction_of_right_length(monkeypatch, capsys):
     captured = {}
     monkeypatch.setattr(
         main, "plot_predictions", lambda d, p: captured.update(prediction=p)
@@ -120,6 +129,36 @@ def test_run_model_plots_prediction_of_right_length(monkeypatch):
     prediction = captured["prediction"]
     assert prediction.shape == (2, 1)
     assert np.isfinite(prediction).all()
+    out = capsys.readouterr().out
+    assert "Naive last-close baseline" in out
+    assert "the naive last-close guess | RMSE:" in out
+
+
+def test_run_model_test_set_skips_windows_overlapping_training_targets(monkeypatch):
+    batch_sizes = set()
+    real_forward = main.StockPredictionModel.forward
+
+    def spy_forward(self, x):
+        batch_sizes.add(x.shape[0])
+        return real_forward(self, x)
+
+    monkeypatch.setattr(main.StockPredictionModel, "forward", spy_forward)
+    monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 3)
+    windows = len(data_input.get_data()) - data_input.lookback_period - 3 + 1
+    train_split = int(windows * 0.8)
+
+    main.run_model(data_input)
+
+    # train, test (gap of prediction_period - 1), all windows, final window
+    assert batch_sizes == {train_split, windows - train_split - 2, windows, 1}
+
+
+def test_run_model_exits_when_gap_leaves_no_test_windows(monkeypatch):
+    monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 5)  # 12 windows: 9 train, 4-day gap
+    with pytest.raises(SystemExit, match="Not enough price history to test"):
+        main.run_model(data_input)
 
 
 # --- main (CLI) ---
