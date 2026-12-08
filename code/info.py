@@ -8,17 +8,18 @@ class DataInput:
     Class to initialise and store data retrieved from yfinance for neural network input.
     """
 
-    def __init__(self, data: yf.Ticker, prediction_period: int):
+    def __init__(self, data: yf.Ticker, prediction_period: int, lookback_multiplier: int = 6):
         """
         Initializes the DataInput class with data from a yf.Ticker object.
         Args:
             data (yf.Ticker): The yf.Ticker object containing stock data.
             prediction_period (int): The number of days to predict.
+            lookback_multiplier (int): Lookback period as a multiple of the prediction period.
         """
         # Gathers the necessary data from the yf.Ticker object
         self.data = data
         self.prediction_period = prediction_period
-        self.lookback_period = get_lookback_period(prediction_period)
+        self.lookback_period = get_lookback_period(prediction_period, lookback_multiplier)
         self.info = data.history(period='5y')
 
         # basic data attributes
