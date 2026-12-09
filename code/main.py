@@ -9,6 +9,9 @@ from torch import nn
 from info import DataInput
 from sklearn.preprocessing import MinMaxScaler
 
+HOLDOUT_DAYS = 126  # ~6 months of trading days that no choice ever sees, to score the whole recipe
+SEEDS = (42, 1, 2)  # one seed's result is too noisy to trust, see docs/grid_test_1.md
+MAX_EPOCHS = 100  # only 5 of 360 grid test runs reached this cap, see docs/grid_test_1.md
 
 def plot_predictions(data_input: DataInput, prediction):
     """
@@ -176,16 +179,23 @@ def train_model(
 
 
 def walk_forward(
-    data_input: DataInput, window_count: int, epochs: int, folds: int = 4, **train_kwargs
+    data_input: DataInput,
+    window_count: int,
+    epochs: int,
+    folds: int = 4,
+    seeds: tuple[int, ...] = SEEDS,
+    **train_kwargs,
 ) -> tuple[int, list[float]]:
     """
     Walk-forward validation: each fold trains a fresh model on all windows before a point in time
     and tests it on the next 10% of windows, against a naive last-close guess.
+    These folds also choose the epoch count, so their scores are optimistic; holdout_test gives the honest one.
     Args:
         data_input (DataInput): An instance of DataInput containing the data and lookback period.
-        window_count (int): Number of windows prepare_data makes from the data.
+        window_count (int): Number of windows to use, from the start of the windows prepare_data makes.
         epochs (int): Maximum epochs to train each fold for.
         folds (int): Number of walk-forward folds.
+        seeds (tuple[int, ...]): Each fold trains one model per seed and averages their test losses.
         train_kwargs: Hyperparameters passed on to train_model.
     Returns:
         tuple: The epoch count that did best across the folds, to train the final model for,
@@ -211,14 +221,16 @@ def walk_forward(
         X_test, y_test = X[test_start:test_end], y[test_start:test_end]
 
         print(f"Fold {k + 1}/{folds}: training on {train_end} windows, testing on {len(X_test)}")
-        _, test_losses = train_model(X[:train_end], y[:train_end], epochs, X_test, y_test, **train_kwargs)
+        test_losses = np.mean(
+            [train_model(X[:train_end], y[:train_end], epochs, X_test, y_test, seed=seed, **train_kwargs)[1] for seed in seeds],
+            axis=0,
+        )
 
         # Naive forecast: every future day equals the window's last close, which is a 0% return
         naive_loss = (y_test ** 2).mean().item()
         results.append((np.array(test_losses), naive_loss))
 
     # Pick one epoch count for all folds by the mean model/naive loss ratio, so calm and volatile folds weigh equally
-    # shortcut: the test folds still choose this one number, so scores are slightly optimistic; hold out a final fold if that matters
     mean_ratio = np.mean([losses / naive for losses, naive in results], axis=0)
     best_epoch = int(mean_ratio.argmin()) + 1
 
@@ -234,31 +246,101 @@ def walk_forward(
     wins = sum(change < 0 for change in rmse_changes)
     print(
         f"At epoch {best_epoch}, the test model beats the naive last-close guess in {wins} of {folds} folds "
-        f"(average RMSE {np.mean(rmse_changes):+.1f}% relative to naive)"
+        f"(average RMSE {np.mean(rmse_changes):+.1f}% relative to naive; optimistic, as these folds chose the epoch)"
     )
     return best_epoch, rmse_changes
 
 
-def run_model(data_input: DataInput):
+def ensemble_predict(
+    X_train: torch.Tensor,
+    y_train: torch.Tensor,
+    epochs: int,
+    X_new: torch.Tensor,
+    seeds: tuple[int, ...] = SEEDS,
+    **train_kwargs,
+) -> torch.Tensor:
     """
-    Validates, trains and runs the stock prediction network
+    Trains one model per seed and predicts X_new with each.
+    Returns:
+        torch.Tensor: Each seed's predictions, shaped (seeds, windows, prediction days).
+    """
+    predictions = []
+    for seed in seeds:
+        model, _ = train_model(X_train, y_train, epochs, seed=seed, **train_kwargs)
+        model.eval()
+        with torch.inference_mode():
+            predictions.append(model(X_new))
+    return torch.stack(predictions)
+
+
+def holdout_test(
+    data_input: DataInput,
+    epochs: int = MAX_EPOCHS,
+    folds: int = 4,
+    holdout_days: int = HOLDOUT_DAYS,
+    seeds: tuple[int, ...] = SEEDS,
+    **train_kwargs,
+) -> tuple[int, list[float], torch.Tensor, torch.Tensor]:
+    """
+    Scores the whole training recipe on the last holdout_days rows, which no choice ever sees:
+    walk-forward picks the epoch count on the rows before them, one model per seed trains on all
+    those rows, and the seeds' averaged predictions are compared with the naive last-close guess.
     Args:
         data_input (DataInput): An instance of DataInput containing the data and lookback period.
+        epochs (int): Maximum epochs for walk-forward to choose from.
+        folds (int): Number of walk-forward folds.
+        holdout_days (int): Number of most recent rows to hold out.
+        seeds (tuple[int, ...]): Seeds to train and average.
+        train_kwargs: Hyperparameters passed on to train_model.
+    Returns:
+        tuple: The epoch count, each walk-forward fold's RMSE in % relative to naive,
+        each seed's holdout predictions (seeds, windows, prediction days) and the holdout targets.
     """
+    lookback, prediction = data_input.lookback_period, data_input.prediction_period
+    if holdout_days < prediction:
+        sys.exit("The holdout must be at least as long as the prediction period.")
+    tune_rows = len(data_input.get_data()) - holdout_days
+    train_windows = tune_rows - lookback - prediction + 1
+    best_epoch, fold_changes = walk_forward(data_input, train_windows, epochs, folds, seeds, **train_kwargs)
+
+    # Scaler fit on the rows before the holdout; the first test window's targets start on the first holdout row
+    X_numpy, y_numpy, _ = prepare_data(data_input, MinMaxScaler(), tune_rows)
+    X, y = torch.from_numpy(X_numpy).float(), torch.from_numpy(y_numpy).float()
+    X_test, y_test = X[tune_rows - lookback:], y[tune_rows - lookback:]
+    predictions = ensemble_predict(X[:train_windows], y[:train_windows], best_epoch, X_test, seeds, **train_kwargs)
+
+    naive_rmse = y_test.pow(2).mean().sqrt().item()
+
+    def rmse_change(pred: torch.Tensor) -> float:
+        return ((pred - y_test).pow(2).mean().sqrt().item() / naive_rmse - 1) * 100
+
+    model_rmse = (predictions.mean(0) - y_test).pow(2).mean().sqrt().item()
+    single = ", ".join(f"{rmse_change(p):+.1f}%" for p in predictions)
+    print(
+        f"Holdout (last {holdout_days} days, never used to choose anything): RMSE {model_rmse:.2f}% "
+        f"vs naive {naive_rmse:.2f}% ({rmse_change(predictions.mean(0)):+.1f}% relative, "
+        f"{len(seeds)} seeds averaged; single seeds {single})"
+    )
+    return best_epoch, fold_changes, predictions, y_test
+
+
+def run_model(data_input: DataInput, holdout_days: int = HOLDOUT_DAYS, seeds: tuple[int, ...] = SEEDS):
+    """
+    Scores the training recipe on a holdout, then follows it on all the data to forecast
+    Args:
+        data_input (DataInput): An instance of DataInput containing the data and lookback period.
+        holdout_days (int): Number of most recent rows to score the recipe on.
+        seeds (tuple[int, ...]): Seeds to train and average.
+    """
+    best_epoch, _, _, _ = holdout_test(data_input, holdout_days=holdout_days, seeds=seeds)
+
+    # The same recipe on all the data, so the holdout score describes this forecast
     X_numpy, y_numpy, final_window_numpy = prepare_data(data_input, MinMaxScaler())
     X = torch.from_numpy(X_numpy).float()
     y = torch.from_numpy(y_numpy).float()
     final_window = torch.from_numpy(final_window_numpy).float().unsqueeze(0)
-
-    best_epoch, _ = walk_forward(data_input, len(X), epochs=200)
-
-    # Training with all data for future predictions, stopping where the fold models did best
-    print(f"Training with all available data for {best_epoch} epochs")
-    stock_prediction_model, _ = train_model(X, y, best_epoch)
-
-    stock_prediction_model.eval()
-    with torch.inference_mode():
-        raw_prediction = stock_prediction_model(final_window)
+    print(f"Training {len(seeds)} models with all available data for {best_epoch} epochs")
+    raw_prediction = ensemble_predict(X, y, best_epoch, final_window, seeds).mean(0)
     # The model predicts % log returns from the last close, so turn them back into prices
     last_close = data_input.get_data()["Close"].iloc[-1]
     prediction = last_close * np.exp(raw_prediction.numpy().reshape(-1, 1) / 100)

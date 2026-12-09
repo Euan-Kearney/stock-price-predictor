@@ -27,16 +27,14 @@ import pandas as pd
 import torch
 import yfinance as yf
 from torch import nn
-from sklearn.preprocessing import MinMaxScaler
 
 from info import DataInput
-from main import prepare_data, train_model, walk_forward
+from main import MAX_EPOCHS, holdout_test
 
 TICKERS = ["META", "AAPL", "AMZN", "NFLX", "GOOGL", "NVDA"]
 # shortcut: 30 is left out because runs grow with the lookback (6x the period), add it with a faster machine
 PERIODS = [1, 5, 10, 20]
 HOLDOUT = 126  # ~6 months of trading days
-EPOCHS = 100  # main.py allows 200, but timing runs picked epoch 3-4; best_epoch in the CSV shows any run hitting the cap
 BASELINE = dict(lookback_multiplier=6, hidden_size=32, num_layers=2, dropout=0.25, lr=0.01, folds=4, seed=42)
 SWEEP = dict(
     lookback_multiplier=[3, 10],
@@ -62,27 +60,18 @@ def run(job: tuple) -> dict:
     row = dict(stage=stage, ticker=ticker, period=period, **cfg)
     train_kwargs = dict(cfg)
     multiplier, folds = train_kwargs.pop("lookback_multiplier"), train_kwargs.pop("folds")
+    seeds = (train_kwargs.pop("seed"),)  # each run is one seed; seeds are compared or averaged across runs
     train_kwargs["loss_fn"] = LOSSES[train_kwargs.pop("loss", "mse")]
-    tune = DataInput(SimpleNamespace(ticker=ticker, history=lambda period: history.iloc[:-HOLDOUT]), period, multiplier)
-    full = DataInput(SimpleNamespace(ticker=ticker, history=lambda period: history), period, multiplier)
-    lookback = tune.lookback_period
+    data_input = DataInput(SimpleNamespace(ticker=ticker, history=lambda period: history), period, multiplier)
     start = time.time()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
-            tune_rows = len(tune.get_data())  # features are causal, so these rows match full's first rows
-            train_windows = tune_rows - lookback - period + 1
-            best_epoch, changes = walk_forward(tune, train_windows, EPOCHS, folds, **train_kwargs)
-
-            # Scaler fit on tuning rows only; the first test window's targets start on the first holdout row
-            X, y, _ = prepare_data(full, MinMaxScaler(), tune_rows)
-            X, y = torch.from_numpy(X).float(), torch.from_numpy(y).float()
-            X_test, y_test = X[tune_rows - lookback:], y[tune_rows - lookback:]
-            model, _ = train_model(X[:train_windows], y[:train_windows], best_epoch, **train_kwargs)
-            model.eval()
-            with torch.inference_mode():
-                pred = model(X_test)
+            best_epoch, changes, predictions, y_test = holdout_test(
+                data_input, MAX_EPOCHS, folds, HOLDOUT, seeds, **train_kwargs
+            )
     except SystemExit as error:  # prepare_data and walk_forward exit when the history is too short
         return {**row, "error": str(error)}
+    pred = predictions.mean(0)
     naive = (y_test ** 2).mean().item()
     final_up = y_test[:, -1] > 0
     return {

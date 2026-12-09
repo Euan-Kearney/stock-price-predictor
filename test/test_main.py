@@ -119,7 +119,7 @@ def test_run_model_plots_prediction_of_right_length(monkeypatch, capsys):
         main, "plot_predictions", lambda d, p: captured.update(prediction=p)
     )
     data_input = DataInput(FakeTicker(make_history(rows=60)), 2)  # small for speed
-    main.run_model(data_input)
+    main.run_model(data_input, holdout_days=5)
     prediction = captured["prediction"]
     assert prediction.shape == (2, 1)
     assert np.isfinite(prediction).all()
@@ -129,34 +129,107 @@ def test_run_model_plots_prediction_of_right_length(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert re.search(r"Fold 4: RMSE [\d.]+% vs naive [\d.]+%", out)
     assert re.search(r"beats the naive last-close guess in \d of 4 folds", out)
+    assert re.search(r"Holdout \(last 5 days, never used to choose anything\): RMSE [\d.]+% vs naive", out)
 
 
-def test_run_model_walk_forward_folds_and_final_epochs(monkeypatch, capsys):
-    batch_sizes = []
-    real_forward = main.StockPredictionModel.forward
+def test_run_model_walk_forward_holdout_and_final_batches(monkeypatch, capsys):
+    batch_sizes, seeds = [], []
+    real_forward, real_train = main.StockPredictionModel.forward, main.train_model
 
     def spy_forward(self, x):
         batch_sizes.append(x.shape[0])
         return real_forward(self, x)
 
+    def spy_train(*args, seed, **kwargs):
+        seeds.append(seed)
+        return real_train(*args, seed=seed, **kwargs)
+
     monkeypatch.setattr(main.StockPredictionModel, "forward", spy_forward)
+    monkeypatch.setattr(main, "train_model", spy_train)
     monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
-    data_input = DataInput(FakeTicker(make_history(rows=100)), 3)
+    data_input = DataInput(FakeTicker(make_history(rows=100)), 3)  # 86 rows, 18-day lookback
+    holdout = 10
     windows = len(data_input.get_data()) - data_input.lookback_period - 3 + 1
-    test_size = windows // 10
+    # walk-forward and the holdout models only use windows whose targets end before the holdout
+    train_windows = windows - holdout
+    test_size = train_windows // 10
 
-    main.run_model(data_input)
+    main.run_model(data_input, holdout_days=holdout)
 
-    # each fold trains on everything before its 10% test block, the last block ending at the newest window
-    train_ends = {windows - (4 - k) * test_size for k in range(4)}
+    # each fold trains on everything before its 10% test block, the last block ending at the last pre-holdout window
+    train_ends = {train_windows - (4 - k) * test_size for k in range(4)}
     # test blocks skip prediction_period - 1 windows whose targets overlap training targets
-    test_windows = test_size - 2
-    assert set(batch_sizes) == train_ends | {test_windows, windows, 1}
+    fold_test_windows = test_size - 2
+    holdout_windows = holdout - 3 + 1
+    assert set(batch_sizes) == train_ends | {fold_test_windows, train_windows, holdout_windows, windows, 1}
 
-    # the final model is the only one fed every window at once, once per epoch
+    # every model is trained once per seed: 4 folds, the holdout model and the final model
+    assert sorted(seeds) == sorted(main.SEEDS * 6)
+    # holdout and final models are fed all their windows at once, once per epoch, per seed
     best_epoch = int(re.search(r"At epoch (\d+)", capsys.readouterr().out)[1])
-    assert 1 <= best_epoch <= 200
-    assert batch_sizes.count(windows) == best_epoch
+    assert 1 <= best_epoch <= main.MAX_EPOCHS
+    assert batch_sizes.count(train_windows) == best_epoch * len(main.SEEDS)
+    assert batch_sizes.count(windows) == best_epoch * len(main.SEEDS)
+
+
+def test_holdout_test_targets_all_fall_in_the_holdout(monkeypatch):
+    train_sizes = []
+    real_ensemble = main.ensemble_predict
+
+    def spy_ensemble(X_train, *args, **kwargs):
+        train_sizes.append(len(X_train))
+        return real_ensemble(X_train, *args, **kwargs)
+
+    monkeypatch.setattr(main, "ensemble_predict", spy_ensemble)
+    data_input = DataInput(FakeTicker(make_history(rows=100)), 3)
+    close = data_input.get_data()["Close"].to_numpy()
+    first_holdout_row = len(close) - 10
+
+    _, _, predictions, y_test = main.holdout_test(data_input, epochs=2, holdout_days=10, seeds=(42, 1))
+
+    assert predictions.shape == (2, 8, 3)  # seeds x holdout windows x days
+    # the first holdout window predicts the first 3 holdout days from the last close before them
+    expected_first = 100 * np.log(close[first_holdout_row:first_holdout_row + 3] / close[first_holdout_row - 1])
+    np.testing.assert_allclose(y_test[0].numpy(), expected_first, rtol=1e-5)
+    expected_last = 100 * np.log(close[-3:] / close[-4])
+    np.testing.assert_allclose(y_test[-1].numpy(), expected_last, rtol=1e-5)
+    # the last training window's targets end on the row before the holdout
+    lookback = data_input.lookback_period
+    assert train_sizes == [first_holdout_row - lookback - 3 + 1]
+
+
+def test_holdout_test_exits_when_holdout_shorter_than_prediction_period():
+    data_input = DataInput(FakeTicker(make_history(rows=100)), 5)
+    with pytest.raises(SystemExit, match="at least as long as the prediction period"):
+        main.holdout_test(data_input, holdout_days=4)
+
+
+def test_ensemble_predict_gives_one_reproducible_prediction_per_seed():
+    X, y = torch.rand(8, 5, 11), torch.rand(8, 2)
+    predictions = main.ensemble_predict(X, y, 3, X[:4], seeds=(1, 2, 1))
+    assert predictions.shape == (3, 4, 2)
+    assert torch.equal(predictions[0], predictions[2])  # same seed, same model
+    assert not torch.equal(predictions[0], predictions[1])
+
+
+def test_run_model_forecast_averages_the_seeds(monkeypatch):
+    captured, outputs = {}, []
+    real_ensemble = main.ensemble_predict
+
+    def spy_ensemble(*args, **kwargs):
+        outputs.append(real_ensemble(*args, **kwargs))
+        return outputs[-1]
+
+    monkeypatch.setattr(main, "ensemble_predict", spy_ensemble)
+    monkeypatch.setattr(main, "plot_predictions", lambda d, p: captured.update(prediction=p))
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 2)
+    main.run_model(data_input, holdout_days=5)
+
+    final = outputs[-1]  # the last ensemble is the forecast from all data
+    assert final.shape == (len(main.SEEDS), 1, 2)
+    last_close = data_input.get_data()["Close"].iloc[-1]
+    expected = last_close * np.exp(final.mean(0).numpy().reshape(-1, 1) / 100)
+    np.testing.assert_allclose(captured["prediction"], expected, rtol=1e-6)
 
 
 def test_train_model_tests_every_epoch_only_with_test_data():
@@ -168,9 +241,9 @@ def test_train_model_tests_every_epoch_only_with_test_data():
 
 def test_run_model_exits_when_gap_leaves_no_test_windows(monkeypatch):
     monkeypatch.setattr(main, "plot_predictions", lambda d, p: None)
-    data_input = DataInput(FakeTicker(make_history(rows=60)), 5)  # 12 windows: 1-window test blocks, 4-window gap
+    data_input = DataInput(FakeTicker(make_history(rows=60)), 5)  # 7 pre-holdout windows: no room for a test block
     with pytest.raises(SystemExit, match="Not enough price history to test"):
-        main.run_model(data_input)
+        main.run_model(data_input, holdout_days=5)
 
 
 # --- main (CLI) ---
