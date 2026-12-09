@@ -10,8 +10,12 @@ Each run is scored two ways, as RMSE in % relative to the naive last-close guess
 Results are written to docs/grid_test_1_results.csv.
 With --losses, it instead compares training loss functions on the default hyperparameters, at one
 prediction period and several seeds, and writes docs/grid_test_1_losses.csv.
+With --ablation, it instead drops one feature group at a time on the default hyperparameters, with the
+seeds' predictions averaged as run_model does, and writes docs/ablation_test_1_results.csv.
+With --confirm, it instead retests the best ablations over several 6-month holdout windows, each scored on
+the 5 years of history before its end, and writes docs/ablation_test_2_results.csv.
 
-Run from the project root: .venv/Scripts/python.exe code/grid_test.py [--losses]
+Run from the project root: .venv/Scripts/python.exe code/grid_test.py [--losses | --ablation | --confirm]
 """
 import argparse
 import contextlib
@@ -29,7 +33,7 @@ import yfinance as yf
 from torch import nn
 
 from info import DataInput
-from main import MAX_EPOCHS, holdout_test
+from main import MAX_EPOCHS, SEEDS, holdout_test
 
 TICKERS = ["META", "AAPL", "AMZN", "NFLX", "GOOGL", "NVDA"]
 # shortcut: 30 is left out because runs grow with the lookback (6x the period), add it with a faster machine
@@ -51,6 +55,22 @@ LOSSES = {"mse": nn.MSELoss(), "mae": nn.L1Loss(), "huber_1": nn.HuberLoss(delta
 LOSS_PERIOD = 5
 LOSS_SEEDS = [42, 1, 2]  # grid test 1 showed seed noise as large as any hyperparameter effect
 LOSS_OUT = OUT.with_name("grid_test_1_losses.csv")
+# Columns of DataInput.get_data; Rolling Std 10/Close is in no group, so every ablation run keeps it
+FEATURE_GROUPS = {
+    "price_ratios": ["Open/Close", "High/Close", "Low/Close"],
+    "moving_averages": ["SMA 5/Close", "SMA 10/Close", "EMA 10/Close"],
+    "volume": ["Volume", "Volume Change"],
+    "returns": ["Daily Returns"],
+}
+ABLATION_PERIODS = [1, 5]
+ABLATION_OUT = OUT.with_name("ablation_test_1_results.csv")
+# RSI, also tested in ablation test 2, was removed from the inputs because of that test
+CONFIRM_DROPS = ["none", "moving_averages"]
+# shortcut: 20 days left out, as it alone doubles the ~4h runtime; add it for a longer run
+CONFIRM_PERIODS = [5, 10]
+CONFIRM_WINDOWS = 4  # holdouts ending 0, 1, 2 and 3 holdout lengths ago, so they don't overlap
+WINDOW_ROWS = 1254  # 5 years of trading days, the history main.py trains and tests on
+CONFIRM_OUT = OUT.with_name("ablation_test_2_results.csv")
 
 
 def run(job: tuple) -> dict:
@@ -60,9 +80,19 @@ def run(job: tuple) -> dict:
     row = dict(stage=stage, ticker=ticker, period=period, **cfg)
     train_kwargs = dict(cfg)
     multiplier, folds = train_kwargs.pop("lookback_multiplier"), train_kwargs.pop("folds")
-    seeds = (train_kwargs.pop("seed"),)  # each run is one seed; seeds are compared or averaged across runs
+    seed = train_kwargs.pop("seed")  # one seed, or a tuple whose predictions are averaged like run_model's
+    seeds = seed if isinstance(seed, tuple) else (seed,)
     train_kwargs["loss_fn"] = LOSSES[train_kwargs.pop("loss", "mse")]
+    drop = [c for group in train_kwargs.pop("drop", "none").split("+") for c in FEATURE_GROUPS.get(group, [])]
+    if "window" in train_kwargs:
+        end = len(history) - train_kwargs.pop("window") * HOLDOUT
+        history = history.iloc[end - WINDOW_ROWS:end]
+        row["holdout_start"] = history.index[-HOLDOUT].date()
     data_input = DataInput(SimpleNamespace(ticker=ticker, history=lambda period: history), period, multiplier)
+    if drop:
+        # Columns are dropped after get_data's dropna, so every ablation scores the same rows and windows
+        get_data = data_input.get_data
+        data_input.get_data = lambda: get_data().drop(columns=drop)
     start = time.time()
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -89,7 +119,7 @@ def run(job: tuple) -> dict:
     }
 
 
-def run_stage(pool: Pool, stage: str, configs: list[dict], histories: dict, periods=PERIODS) -> pd.DataFrame:
+def run_stage(pool: Pool, stage: str, configs: list[dict], histories: dict, periods=PERIODS, out=None) -> pd.DataFrame:
     jobs = [(stage, t, histories[t], p, c) for c in configs for t in TICKERS for p in periods]
     # Longest jobs first, so no core sits idle at the end
     jobs.sort(key=lambda j: -j[3] * j[4]["lookback_multiplier"] * j[4]["hidden_size"] * j[4]["num_layers"])
@@ -98,6 +128,8 @@ def run_stage(pool: Pool, stage: str, configs: list[dict], histories: dict, peri
         rows.append(row)
         if i % 50 == 0 or i == len(jobs):
             print(f"{stage}: {i}/{len(jobs)} runs done", flush=True)
+            if out:  # checkpoint, so a long run that dies keeps what it finished
+                pd.DataFrame(rows).to_csv(out, index=False)
     return pd.DataFrame(rows)
 
 
@@ -124,16 +156,47 @@ def compare_losses(histories: dict):
     print(f"\nSaved {len(results)} runs to {LOSS_OUT}")
 
 
+def compare_ablation(histories: dict):
+    configs = [{**BASELINE, "seed": SEEDS, "drop": drop} for drop in ["none", *FEATURE_GROUPS]]
+    with Pool() as pool:
+        results = run_stage(pool, "ablation", configs, histories, ABLATION_PERIODS)
+    results.to_csv(ABLATION_OUT, index=False)
+    metrics = ["cv", "holdout", "holdout_mae", "holdout_direction", "best_epoch"]
+    pd.set_option("display.width", 250)
+    print(f"\nMean over {len(TICKERS)} tickers x periods {ABLATION_PERIODS}, {len(SEEDS)} seeds averaged:\n",
+          results.groupby("drop")[metrics].mean().round(2).to_string())
+    print("\nHoldout RMSE vs naive by ticker and period:\n",
+          results.pivot_table(index="drop", columns=["period", "ticker"], values="holdout").round(2).to_string())
+    print(f"\nSaved {len(results)} runs to {ABLATION_OUT}")
+
+
+def confirm_ablation(histories: dict):
+    configs = [{**BASELINE, "seed": SEEDS, "drop": d, "window": w} for d in CONFIRM_DROPS for w in range(CONFIRM_WINDOWS)]
+    with Pool() as pool:
+        results = run_stage(pool, "confirm", configs, histories, CONFIRM_PERIODS, CONFIRM_OUT)
+    results.to_csv(CONFIRM_OUT, index=False)
+    pd.set_option("display.width", 250)
+    print("\nHoldout RMSE vs naive, mean over tickers:\n",
+          results.pivot_table(index="drop", columns=["holdout_start", "period"], values="holdout").round(2).to_string())
+    print(f"\nSaved {len(results)} runs to {CONFIRM_OUT}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--losses", action="store_true", help="compare training loss functions instead")
+    parser.add_argument("--ablation", action="store_true", help="drop one feature group at a time instead")
+    parser.add_argument("--confirm", action="store_true", help="retest the best ablations over several holdouts")
     args = parser.parse_args()
-    histories = {t: yf.Ticker(t).history(period="5y") for t in TICKERS}
+    histories = {t: yf.Ticker(t).history(period="10y" if args.confirm else "5y") for t in TICKERS}
     for t, h in histories.items():
         print(f"{t}: {len(h)} rows, {h.index[0].date()} to {h.index[-1].date()}, holdout from {h.index[-HOLDOUT].date()}")
     OUT.parent.mkdir(exist_ok=True)
     if args.losses:
         return compare_losses(histories)
+    if args.ablation:
+        return compare_ablation(histories)
+    if args.confirm:
+        return confirm_ablation(histories)
     params = list(BASELINE)
 
     with Pool() as pool:

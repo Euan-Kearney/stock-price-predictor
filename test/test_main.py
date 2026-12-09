@@ -78,7 +78,7 @@ def test_prepare_data_fit_rows_only_fits_scaler_on_prefix(fake_ticker):
 
 
 def test_prepare_data_exits_when_history_too_short():
-    data_input = DataInput(FakeTicker(make_history(rows=50)), 5)  # 36 rows -> 2 windows, needs 10
+    data_input = DataInput(FakeTicker(make_history(rows=50)), 5)  # 41 rows -> 7 windows, needs 10
     with pytest.raises(SystemExit, match="Not enough price history"):
         main.prepare_data(data_input, MinMaxScaler())
 

@@ -38,7 +38,6 @@ class DataInput:
         self.sma_10 = self.info['Close'].rolling(window=10).mean()
         self.ema_10 = self.info['Close'].ewm(span=10).mean()
         self.rolling_std_10 = self.info['Close'].rolling(window=10).std()
-        self.rsi = calculate_rsi(self.info['Close'])
 
     def get_data(self) -> pd.DataFrame:
         """
@@ -60,7 +59,6 @@ class DataInput:
             'SMA 10/Close': self.sma_10 / close,
             'EMA 10/Close': self.ema_10 / close,
             'Rolling Std 10/Close': self.rolling_std_10 / close,
-            'RSI': self.rsi
         }).replace([np.inf, -np.inf], np.nan).dropna().reset_index(drop=True)
 
 
@@ -73,24 +71,3 @@ def get_lookback_period(prediction_period: int, multiplier: int = 6) -> int:
         lookback_period (int): The lookback period, which is 6 times the prediction period.
     """
     return prediction_period * multiplier
-
-
-def calculate_rsi(data: pd.Series, period: int = 14) -> pd.Series:
-    """
-    Calculates the Relative Strength Index (RSI) for a given data series.
-    Args:
-        data (pd.Series): The data series to calculate RSI for.
-        period (int): The period over which to calculate RSI.
-    Returns:
-        pd.Series: The RSI values.
-    """
-    delta = data.diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-    avg_gain = gain.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1/period, min_periods=period, adjust=False).mean()
-    
-    rs = avg_gain / (avg_loss +  1e-10) 
-    rsi = 100 - (100 / (1 + rs))
-
-    return rsi
