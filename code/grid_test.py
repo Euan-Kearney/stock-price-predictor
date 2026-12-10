@@ -14,8 +14,14 @@ With --ablation, it instead drops one feature group at a time on the default hyp
 seeds' predictions averaged as run_model does, and writes docs/ablation_test_1_results.csv.
 With --confirm, it instead retests the best ablations over several 6-month holdout windows, each scored on
 the 5 years of history before its end, and writes docs/ablation_test_2_results.csv.
+With --earnings-check, it runs the current inputs on the --confirm windows, splits each holdout's errors by whether
+the window holds an earnings reaction, and writes docs/earnings_check_results.csv, the base for --features.
+With --features GROUP [GROUP ...], it adds each new input group on the same windows, compares it with the base
+runs and writes docs/feature_test_1_results.csv (or --out).
+Downloads are cached in data_cache/, so tests share one copy of the data; delete the folder to refresh it.
 
-Run from the project root: .venv/Scripts/python.exe code/grid_test.py [--losses | --ablation | --confirm]
+Run from the project root: .venv/Scripts/python.exe code/grid_test.py [--losses | --ablation | --confirm |
+    --earnings-check | --features GROUP ...]
 """
 import argparse
 import contextlib
@@ -32,7 +38,10 @@ import torch
 import yfinance as yf
 from torch import nn
 
-from info import DataInput
+from info import (
+    DataInput, analyst_features, earnings_features, earnings_reaction_days, market_features,
+    rates_features, volatility_features,
+)
 from main import MAX_EPOCHS, SEEDS, holdout_test
 
 TICKERS = ["META", "AAPL", "AMZN", "NFLX", "GOOGL", "NVDA"]
@@ -71,6 +80,50 @@ CONFIRM_PERIODS = [5, 10]
 CONFIRM_WINDOWS = 4  # holdouts ending 0, 1, 2 and 3 holdout lengths ago, so they don't overlap
 WINDOW_ROWS = 1254  # 5 years of trading days, the history main.py trains and tests on
 CONFIRM_OUT = OUT.with_name("ablation_test_2_results.csv")
+CACHE = Path(__file__).resolve().parent.parent / "data_cache"
+EARNINGS_OUT = OUT.with_name("earnings_check_results.csv")
+EARNINGS_WINDOWS_OUT = OUT.with_name("earnings_check_windows.csv")
+# New input groups, each tested on top of the current inputs; columns come from build_candidates
+FEATURE_ADDS = {
+    "market": ["Market Return", "Residual Return"],
+    "volatility": ["Log VIX", "VIX/VIX3M"],
+    "earnings": ["Days To Earnings", "Days Since Earnings", "Earnings Surprise"],
+    "rates": ["10Y Change 20d", "Curve Slope", "Credit 20d"],
+    "analyst": ["Net Upgrades 20d", "Net Target Revisions 20d"],
+}
+# Decided before any feature test ran: a group is adopted only if all of these hold
+ADOPT_T = 2.5  # window-level t, with 4 windows (3.2 is the 5% threshold)
+ADOPT_WIN_SHARE = 28 / 48  # share of paired runs it must beat the base in
+
+
+def load(name: str, fetch):
+    """
+    Returns data_cache/{name}.pkl, calling fetch() and saving its result first if the file doesn't exist.
+    yfinance values change between downloads, so tests that must be comparable share one cached copy.
+    Pickle keeps yfinance's timezone-aware index, which CSV would lose. Delete the folder to refresh.
+    """
+    path = CACHE / f"{name}.pkl"
+    if path.exists():
+        return pd.read_pickle(path)
+    data = fetch()
+    if data is None or data.empty:  # yfinance returns empty frames on transient failures, which must not be frozen
+        raise RuntimeError(f"No data downloaded for {name}")
+    CACHE.mkdir(exist_ok=True)
+    data.to_pickle(path)
+    return data
+
+
+def load_history(symbol: str, years: int) -> pd.DataFrame:
+    """
+    Cached daily bars for the given number of years, up to yesterday's close.
+    Dates rather than period="10y", which yfinance returns empty for META; end is exclusive, so a run
+    during market hours never caches today's unfinished bar.
+    """
+    today = pd.Timestamp.today().normalize()
+    return load(
+        f"{symbol}_{years}y",
+        lambda: yf.Ticker(symbol).history(start=today - pd.DateOffset(years=years), end=today),
+    )
 
 
 def run(job: tuple) -> dict:
@@ -82,13 +135,20 @@ def run(job: tuple) -> dict:
     multiplier, folds = train_kwargs.pop("lookback_multiplier"), train_kwargs.pop("folds")
     seed = train_kwargs.pop("seed")  # one seed, or a tuple whose predictions are averaged like run_model's
     seeds = seed if isinstance(seed, tuple) else (seed,)
+    keep_windows = train_kwargs.pop("keep_windows", False)
     train_kwargs["loss_fn"] = LOSSES[train_kwargs.pop("loss", "mse")]
     drop = [c for group in train_kwargs.pop("drop", "none").split("+") for c in FEATURE_GROUPS.get(group, [])]
+    add = [c for group in train_kwargs.pop("add", "none").split("+") for c in FEATURE_ADDS.get(group, [])]
     if "window" in train_kwargs:
         end = len(history) - train_kwargs.pop("window") * HOLDOUT
         history = history.iloc[end - WINDOW_ROWS:end]
         row["holdout_start"] = history.index[-HOLDOUT].date()
-    data_input = DataInput(SimpleNamespace(ticker=ticker, history=lambda period: history), period, multiplier)
+    data_input = DataInput(
+        SimpleNamespace(ticker=ticker, history=lambda period: history), period, multiplier,
+        extra_features=history[add] if add else None,
+    )
+    if add:  # the new columns are warmed up on the full download, so they must not cost the window any rows
+        assert len(data_input.get_data()) == len(history) - 9, f"{add} left missing values in the window"
     if drop:
         # Columns are dropped after get_data's dropna, so every ablation scores the same rows and windows
         get_data = data_input.get_data
@@ -104,6 +164,14 @@ def run(job: tuple) -> dict:
     pred = predictions.mean(0)
     naive = (y_test ** 2).mean().item()
     final_up = y_test[:, -1] > 0
+    if keep_windows:
+        # The holdout is the last HOLDOUT rows of get_data, which are the history's last rows only if dropna cut nothing but the start
+        assert len(data_input.get_data()) == len(history) - 9, "get_data dropped rows mid-series"
+        dates = history.index[-HOLDOUT:]
+        model_se, naive_se = ((pred - y_test) ** 2).mean(1), (y_test ** 2).mean(1)
+        row["windows"] = [
+            (dates[j], dates[j + period - 1], model_se[j].item(), naive_se[j].item()) for j in range(len(y_test))
+        ]
     return {
         **row,
         "best_epoch": best_epoch,
@@ -129,7 +197,7 @@ def run_stage(pool: Pool, stage: str, configs: list[dict], histories: dict, peri
         if i % 50 == 0 or i == len(jobs):
             print(f"{stage}: {i}/{len(jobs)} runs done", flush=True)
             if out:  # checkpoint, so a long run that dies keeps what it finished
-                pd.DataFrame(rows).to_csv(out, index=False)
+                pd.DataFrame(rows).drop(columns="windows", errors="ignore").to_csv(out, index=False)
     return pd.DataFrame(rows)
 
 
@@ -181,13 +249,128 @@ def confirm_ablation(histories: dict):
     print(f"\nSaved {len(results)} runs to {CONFIRM_OUT}")
 
 
+def earnings_check(histories: dict):
+    """Splits the current model's holdout errors by whether each window's target days include an earnings reaction."""
+    configs = [{**BASELINE, "seed": SEEDS, "window": w, "keep_windows": True} for w in range(CONFIRM_WINDOWS)]
+    with Pool() as pool:
+        results = run_stage(pool, "earnings", configs, histories, CONFIRM_PERIODS, EARNINGS_OUT)
+    windows = results[["ticker", "period", "window", "windows"]].explode("windows").reset_index(drop=True)
+    windows[["start", "end", "model_se", "naive_se"]] = pd.DataFrame(windows.pop("windows").tolist())
+    for ticker, history in histories.items():
+        earnings = load(f"{ticker}_earnings", lambda: yf.Ticker(ticker).get_earnings_dates(limit=100))
+        reactions = earnings_reaction_days(earnings.index, history.index)
+        rows = windows["ticker"] == ticker
+        windows.loc[rows, "earnings"] = [
+            ((reactions >= s) & (reactions <= e)).any() for s, e in windows.loc[rows, ["start", "end"]].itertuples(index=False)
+        ]
+    windows["earnings"] = windows["earnings"].astype(bool)  # filled one ticker at a time, so it starts as object dtype
+    results.drop(columns="windows").to_csv(EARNINGS_OUT, index=False)
+    windows.to_csv(EARNINGS_WINDOWS_OUT, index=False)
+    earnings_summary(windows)
+    print(f"\nSaved {len(results)} runs to {EARNINGS_OUT} and {len(windows)} windows to {EARNINGS_WINDOWS_OUT}")
+
+
+def earnings_summary(windows: pd.DataFrame):
+    """
+    Model/naive MSE in holdout windows with and without an earnings reaction, and each group's share of the
+    model's and the naive guess's squared error. Prints; takes earnings_check's windows or its saved CSV.
+    """
+    def split(g: pd.DataFrame) -> pd.Series:
+        e, o = g[g["earnings"]], g[~g["earnings"]]
+        return pd.Series({
+            "earnings_windows_%": g["earnings"].mean() * 100,
+            "ratio_earnings": e["model_se"].sum() / e["naive_se"].sum(),
+            "ratio_other": o["model_se"].sum() / o["naive_se"].sum(),
+            "naive_se_share_earnings_%": e["naive_se"].sum() / g["naive_se"].sum() * 100,
+            "excess_se_earnings": (e["model_se"] - e["naive_se"]).sum() / len(g),
+            "excess_se_other": (o["model_se"] - o["naive_se"]).sum() / len(g),
+        })
+
+    pd.set_option("display.width", 250)
+    print("\nModel/naive MSE ratio in windows with and without an earnings reaction:\n",
+          windows.groupby(["ticker", "period"]).apply(split).round(3).to_string(),
+          "\n\nAll tickers:\n", windows.groupby("period").apply(split).round(3).to_string(),
+          "\n\nBy ticker, both periods:\n", windows.groupby("ticker").apply(split).round(3).to_string())
+
+
+def build_candidates(ticker: str, history: pd.DataFrame) -> pd.DataFrame:
+    """Every FEATURE_ADDS column for one ticker, on its full download, so rolling features are warm in every window."""
+    close, dates = history["Close"], history.index
+    other = {s: load_history(s, 10)["Close"] for s in ["SPY", "^VIX", "^VIX3M", "^TNX", "^IRX", "HYG", "IEF"]}
+    earnings = load(f"{ticker}_earnings", lambda: yf.Ticker(ticker).get_earnings_dates(limit=100))
+    grades = load(f"{ticker}_grades", lambda: yf.Ticker(ticker).upgrades_downgrades)
+    return pd.concat([
+        market_features(close, other["SPY"]),
+        volatility_features(other["^VIX"], other["^VIX3M"], dates),
+        earnings_features(earnings, dates),
+        rates_features(other["^TNX"], other["^IRX"], other["HYG"], other["IEF"], dates),
+        analyst_features(grades, dates),
+    ], axis=1)
+
+
+def paired_summary(results: pd.DataFrame, base: pd.DataFrame) -> pd.DataFrame:
+    """
+    Each feature set's scores, and its paired differences from the base over ticker, period and window.
+    Negative differences mean the set beat the base. The window-level t averages each window over tickers
+    and periods first, which allows for the tickers in one window being correlated.
+    """
+    keys = ["ticker", "period", "window"]
+    base = base.set_index(keys)
+    rows = {}
+    for name, g in [("base", base.reset_index()), *results.groupby("add")]:
+        g = g.set_index(keys)
+        d = g["holdout"] - base["holdout"].reindex(g.index)
+        windows = d.groupby(level="window").mean()
+        t = windows.mean() / (windows.std() / np.sqrt(len(windows))) if name != "base" else np.nan
+        by_period = d.groupby(level="period").mean()
+        rows[name] = {
+            "cv": g["cv"].mean(), "holdout": g["holdout"].mean(), "holdout_median": g["holdout"].median(),
+            "beats_naive_%": (g["holdout"] < 0).mean() * 100, "holdout_mae": g["holdout_mae"].mean(),
+            "direction_%": g["holdout_direction"].mean(),
+            "d_cv": (g["cv"] - base["cv"].reindex(g.index)).mean(),
+            "d_holdout": d.mean(), "d_holdout_se": d.std() / np.sqrt(len(d)),
+            "d_mae": (g["holdout_mae"] - base["holdout_mae"].reindex(g.index)).mean(),
+            "better": f"{(d < 0).sum()}/{len(d)}", "window_t": t,
+            "d_excl_best": d.drop(d.idxmin()).mean() if name != "base" else np.nan,
+            **{f"d_{p}d": v for p, v in by_period.items()},
+            "best_epoch": g["best_epoch"].median(),
+            "adopt": name != "base" and d.mean() < 0 and -t >= ADOPT_T and (d < 0).mean() >= ADOPT_WIN_SHARE
+                     and d.drop(d.idxmin()).mean() < 0 and (by_period < 0).all(),
+        }
+    return pd.DataFrame(rows).T
+
+
+def compare_features(histories: dict, groups: list[str], base_csv: Path, base_add: str | None, out: Path):
+    """Tests each group (or "a+b" combination) on top of the current inputs, over the --confirm windows and periods."""
+    histories = {t: h.join(build_candidates(t, h)) for t, h in histories.items()}
+    configs = [{**BASELINE, "seed": SEEDS, "add": g, "window": w} for g in groups for w in range(CONFIRM_WINDOWS)]
+    with Pool() as pool:
+        results = run_stage(pool, "features", configs, histories, CONFIRM_PERIODS, out)
+    results.to_csv(out, index=False)
+    base = pd.read_csv(base_csv)
+    if base_add:
+        base = base[base["add"] == base_add]
+    pd.set_option("display.width", 300)
+    print(f"\nBase: {base_csv.name}{f' ({base_add})' if base_add else ''}. Holdout RMSE vs naive, paired over tickers x periods x windows:\n",
+          paired_summary(results, base).round(2).to_string())
+    print("\nDelta holdout by ticker:\n", results.set_index(["ticker", "period", "window"]).groupby("add")["holdout"].apply(
+        lambda h: (h - base.set_index(["ticker", "period", "window"])["holdout"].reindex(h.index)).groupby(level="ticker").mean()
+    ).unstack().round(2).to_string())
+    print(f"\nSaved {len(results)} runs to {out}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[1])
     parser.add_argument("--losses", action="store_true", help="compare training loss functions instead")
     parser.add_argument("--ablation", action="store_true", help="drop one feature group at a time instead")
     parser.add_argument("--confirm", action="store_true", help="retest the best ablations over several holdouts")
+    parser.add_argument("--earnings-check", action="store_true", help="split holdout errors by earnings windows")
+    parser.add_argument("--features", nargs="+", metavar="GROUP", help=f"add input groups ({', '.join(FEATURE_ADDS)}; a+b combines)")
+    parser.add_argument("--base", default=EARNINGS_OUT.name, help="docs/ CSV whose runs are the base for --features")
+    parser.add_argument("--base-add", help="the base CSV's add value to compare against, if it has several")
+    parser.add_argument("--out", default="feature_test_1_results.csv", help="docs/ CSV for --features results")
     args = parser.parse_args()
-    histories = {t: yf.Ticker(t).history(period="10y" if args.confirm else "5y") for t in TICKERS}
+    histories = {t: load_history(t, 5 if not (args.confirm or args.earnings_check or args.features) else 10) for t in TICKERS}
     for t, h in histories.items():
         print(f"{t}: {len(h)} rows, {h.index[0].date()} to {h.index[-1].date()}, holdout from {h.index[-HOLDOUT].date()}")
     OUT.parent.mkdir(exist_ok=True)
@@ -197,6 +380,10 @@ def main():
         return compare_ablation(histories)
     if args.confirm:
         return confirm_ablation(histories)
+    if args.earnings_check:
+        return earnings_check(histories)
+    if args.features:
+        return compare_features(histories, args.features, OUT.with_name(args.base), args.base_add, OUT.with_name(args.out))
     params = list(BASELINE)
 
     with Pool() as pool:
